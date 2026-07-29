@@ -1,8 +1,16 @@
-// PLE TinyLM inference on the ESP32-S3.
+// PLE TinyLM inference on the ESP32-S3 (interactive build).
 // The 28.9M-param model (14.9MB, 4-bit) lives in a flash 'model' partition,
 // memory-mapped so the 25M table is read a row at a time from flash; the hot
 // tied head plus scratch and KV cache sit in PSRAM. Same llm.h that was verified
 // against PyTorch on the host -- only the platform hooks differ here.
+//
+// CHANGES vs single-shot build:
+//   * Free-form interactive prompts over Serial (UTF-8, one line per prompt,
+//     Enter runs it). On-chip encode_text() does greedy-longest-match BPE.
+//   * Setup still runs the "Once upon a time" demo once so you can confirm the
+//     device is alive without a keyboard; after that it waits for Serial input.
+//   * run_generation() is idempotent: Scratch / KV cache / int8 head are kept
+//     across calls (reused, no per-prompt realloc).
 
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
@@ -11,6 +19,7 @@
 #define LLM_PROFILE_NOW() esp_timer_get_time()
 #include "../common/llm.h"
 #include "vocab.h"
+#include "vocab_encode.h"       // encode_text() / greedy-longest-match tables
 
 // Keep this at 1 — display_begin() now auto-detects whether a panel is physically
 // connected at boot. If nothing is wired, display_*() calls silently become no-ops
@@ -31,8 +40,14 @@ static void display_report() {
 }
 #endif
 
-static const int PROMPT_IDS[] = {433, 447, 259, 405}; // "Once upon a time"
+// First-boot demo prompt (matches what gen_assets.py prints for "Once upon a time").
+static const int PROMPT_IDS[] = {433, 447, 259, 405};
 static const int N_GENERATE = 200;
+
+// Maximum chars typed on one line before hitting Enter. TinyStories prompts are short.
+#define LINE_BUF_CHARS 256
+// Upper bound on tokens we will accept for a typed prompt.
+#define PROMPT_MAX_TOKS 128
 
 // Emit one token to every active output (serial always; TFT when enabled).
 static void emit(int tok) {
@@ -134,10 +149,141 @@ static void blink(uint8_t g) {
 #endif
 }
 
+// ---- One generation pass (callable any number of times) --------------------
+// prompt_ids are encoded token IDs of length n_prompt. After priming them into
+// the KV cache we greedily generate up to N_GENERATE more tokens.
+static void run_generation(const int *prompt_ids, int n_prompt) {
+  // Fresh screen for every run (no-op if display_ok == false)
+#if USE_DISPLAY
+  display_home();
+#endif
+
+  Serial.print("\n>>> ");
+  // Echo the prompt as readable text before generation starts, so typed prompts
+  // show up both at input-time and in the generation transcript.
+  for (int i = 0; i < n_prompt; i++) emit(prompt_ids[i]);
+
+  int pos = 0, tok = 0;
+  for (int i = 0; i < n_prompt; i++) {  // prime with the prompt
+    tok = prompt_ids[i];
+    llm_forward(&model, tok, pos++, &s);
+  }
+
+  llm_profile_reset(&s);
+
+  int64_t t_start = 0;
+  int64_t decode_us = 0;
+  int decoded = 0;
+  t_start = esp_timer_get_time();
+  Cfg *c = &model.c;
+  (void)c;
+  for (int step = 0; step < N_GENERATE && pos < model.c.seq_len; step++) {
+    // greedy: argmax over the trained vocab
+    int best = 0; float bv = -1e30f;
+    for (int v = 0; v < VOCAB_N; v++)
+      if (s.logits[v] > bv) { bv = s.logits[v]; best = v; }
+    tok = best;
+    emit(tok);
+    blink((step & 1) ? 40 : 8);
+
+    int64_t d0 = esp_timer_get_time();
+    llm_forward(&model, tok, pos++, &s);
+    decode_us += esp_timer_get_time() - d0;
+    decoded++;
+    if ((step & 7) == 0) delay(0);  // feed the task WDT ~every 8 tokens (~1.1s), near-free
+  }
+  int64_t total_us = esp_timer_get_time() - t_start;
+
+  blink(0);
+  Serial.printf("\n\n--- %d tokens in %.2f s ---\n", decoded, total_us / 1e6);
+  Serial.printf("throughput: %.2f tok/s   (%.1f ms/token)\n",
+                decoded * (double)1e6 / (double)total_us, decode_us / 1000.0 / decoded);
+  if (s.profile.calls) {
+    float n = (float)s.profile.calls * 1000.f;
+    Serial.printf("profile ms/token: input %.1f | attn %.1f | ffn %.1f | ple %.1f | head %.1f\n",
+                  s.profile.input_us / n, s.profile.attn_us / n,
+                  s.profile.ffn_us / n, s.profile.ple_us / n,
+                  s.profile.head_us / n);
+  }
+#if USE_DISPLAY
+  // Closing card: compute-only tok/s (the model's own speed) + ms/token.
+  display_stats(decoded * 1e6f / decode_us, decode_us / 1000.0f / decoded);
+#endif
+  Serial.flush();
+}
+
+// ---- Serial line accumulator for interactive prompt input ------------------
+static char line_buf[LINE_BUF_CHARS + 1];
+static int  line_len = 0;
+static int  ids_buf[PROMPT_MAX_TOKS];
+
+static void prompt_interactive_reset() {
+  line_len = 0;
+  line_buf[0] = 0;
+  Serial.print("\n\n? ");   // prompt marker for the next typed line
+  Serial.flush();
+}
+
+static void serial_consume_line() {
+  while (Serial.available()) {
+    int ch = Serial.read();
+    if (ch < 0) return;
+
+    if (ch == '\r' || ch == '\n') {
+      // Enter: end the current line, run generation if non-empty
+      if (ch == '\r') {
+        // swallow a following \n if present (CRLF hosts)
+        int nxt = Serial.peek();
+        if (nxt == '\n') Serial.read();
+      }
+      if (line_len == 0) {
+        // empty line -- just re-prompt
+        prompt_interactive_reset();
+        continue;
+      }
+      line_buf[line_len] = 0;
+      Serial.write('\n');
+
+      // encode and run
+      int n_ids = encode_text(line_buf, line_len, ids_buf, PROMPT_MAX_TOKS);
+      if (n_ids < 0) {
+        Serial.println("encode: unmatched byte (shouldn't happen with bytefallback BPE)");
+      } else if (n_ids == 0) {
+        Serial.println("prompt encoded to empty -- skipping");
+      } else {
+        run_generation(ids_buf, n_ids);
+      }
+      prompt_interactive_reset();
+      return;
+    }
+
+    if (ch == '\b' || ch == 0x7F) {
+      // backspace -- rub one char out on the host terminal too
+      if (line_len > 0) {
+        line_len--;
+        Serial.write("\b \b", 3);
+      }
+      continue;
+    }
+
+    // ignore other non-printable control chars
+    if (ch < 0x20) continue;
+
+    if (line_len >= LINE_BUF_CHARS) {
+      // silently drop; user has been typing way too long
+      continue;
+    }
+    line_buf[line_len++] = (char)ch;
+    Serial.write((uint8_t)ch);  // local echo
+  }
+}
+
+// ---- setup / loop ----------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("\n=== ESP32-S3 PLE TinyLM ===");
+  Serial.println("\n=== ESP32-S3 PLE TinyLM (interactive) ===");
+  Serial.println("type a story prompt and press Enter to generate.");
 
   // Map the model partition.
   const esp_partition_t *part = esp_partition_find_first(
@@ -190,55 +336,14 @@ void setup() {
   Serial.printf("PSRAM free after alloc: %u KB\n\n",
                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
 
-  // ---- generate ----
-  Serial.print(">>> ");
-  int n_prompt = sizeof(PROMPT_IDS) / sizeof(int);
-  int pos = 0, tok = 0;
-  int64_t t_start = 0;
-  int64_t decode_us = 0;
-  int decoded = 0;
+  // Boot demo: the classic "Once upon a time" prompt (once, then go interactive).
+  run_generation(PROMPT_IDS, sizeof(PROMPT_IDS) / sizeof(PROMPT_IDS[0]));
 
-  for (int i = 0; i < n_prompt; i++) {  // prime with the prompt
-    tok = PROMPT_IDS[i];
-    emit(tok);
-    llm_forward(&model, tok, pos++, &s);
-  }
-
-  llm_profile_reset(&s);
-
-  t_start = esp_timer_get_time();
-  for (int step = 0; step < N_GENERATE && pos < model.c.seq_len; step++) {
-    // greedy: argmax over the trained vocab
-    int best = 0; float bv = -1e30f;
-    for (int v = 0; v < VOCAB_N; v++)
-      if (s.logits[v] > bv) { bv = s.logits[v]; best = v; }
-    tok = best;
-    emit(tok);
-    blink((step & 1) ? 40 : 8);
-
-    int64_t d0 = esp_timer_get_time();
-    llm_forward(&model, tok, pos++, &s);
-    decode_us += esp_timer_get_time() - d0;
-    decoded++;
-    if ((step & 7) == 0) delay(0);  // feed the task WDT ~every 8 tokens (~1.1s), near-free
-  }
-  int64_t total_us = esp_timer_get_time() - t_start;
-
-  Serial.printf("\n\n--- %d tokens in %.2f s ---\n", decoded, total_us / 1e6);
-  Serial.printf("throughput: %.2f tok/s   (%.1f ms/token)\n",
-                decoded * 1e6 / total_us, decode_us / 1000.0 / decoded);
-  if (s.profile.calls) {
-    float n = (float)s.profile.calls * 1000.f;
-    Serial.printf("profile ms/token: input %.1f | attn %.1f | ffn %.1f | ple %.1f | head %.1f\n",
-                  s.profile.input_us / n, s.profile.attn_us / n,
-                  s.profile.ffn_us / n, s.profile.ple_us / n,
-                  s.profile.head_us / n);
-  }
-#if USE_DISPLAY
-  // Closing card: compute-only tok/s (the model's own speed) + ms/token.
-  display_stats(decoded * 1e6f / decode_us, decode_us / 1000.0f / decoded);
-#endif
-  blink(0);
+  // After the first run, wait for the user to type lines on Serial.
+  prompt_interactive_reset();
 }
 
-void loop() { delay(10000); }
+void loop() {
+  serial_consume_line();
+  delay(5);  // soft yield; USB CDC / task WDTs are fine at this cadence
+}

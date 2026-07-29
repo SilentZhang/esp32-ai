@@ -24,3 +24,4 @@ videos/
 *.mov
 *.MOV
 *.MP4
+build/*
