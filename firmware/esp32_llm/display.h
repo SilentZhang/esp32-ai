@@ -5,11 +5,15 @@
 //     GND->GND, VCC->3V3, SCL->GPIO46, SDA->GPIO18. Set OLED_CONTROLLER to match
 //     the panel: 1.3" is usually SH1106, 0.96" usually SSD1306. Wrong choice ->
 //     top row correct, rest noise (SH1106-as-SSD1306) -> flip the define.
-//   DISPLAY_TFT_SPI -- 2.0" 240x320 SPI ST7789 (GMT020-02-7P). Wiring in the TFT
+//   DISPLAY_TFT_SPI  -- 2.0" 240x320 SPI ST7789 (GMT020-02-7P). Wiring in the TFT
 //     block below. Nicer color hero shot for later.
 //
 // The API (display_begin / display_puts) is identical for both, so the sketch
 // integration never changes -- only this header and the wiring.
+//
+// Auto-detect: display_begin() probes the bus at startup. If no panel is
+// physically connected, all display_*() calls become no-ops so the firmware
+// keeps working over serial without changing USE_DISPLAY.
 #ifndef DISPLAY_H
 #define DISPLAY_H
 
@@ -18,6 +22,9 @@
 #ifndef DISPLAY_KIND
 #define DISPLAY_KIND DISPLAY_OLED_I2C
 #endif
+
+// Runtime guard: true iff a panel was detected on the bus.
+static bool display_ok = false;
 
 // ==================== 128x64 I2C OLED (SH1106 or SSD1306) ===================
 #if DISPLAY_KIND == DISPLAY_OLED_I2C
@@ -53,6 +60,7 @@ static Adafruit_SSD1306 oled = Adafruit_SSD1306(SCR_W, SCR_H, &Wire, -1);
 static int ox = 0, oy = 0;
 
 static void display_home() {
+  if (!display_ok) return;
   oled.clearDisplay();
   ox = 0; oy = 0;
 }
@@ -60,10 +68,16 @@ static void display_home() {
 static void display_begin() {
   Wire.begin(OLED_SDA, OLED_SCL);
   Wire.setClock(400000);   // 400kHz fast I2C -> ~4x quicker frame flush than default
+
+  // ---- I2C probe: if no ACK at OLED_ADDR, disable display silently ----
+  Wire.beginTransmission(OLED_ADDR);
+  display_ok = (Wire.endTransmission(true) == 0);
+  if (!display_ok) return;
+
 #if OLED_CONTROLLER == OLED_SH1106
-  oled.begin(OLED_ADDR, true);
+  if (!oled.begin(OLED_ADDR, true)) { display_ok = false; return; }
 #else
-  oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) { display_ok = false; return; }
 #endif
   oled.clearDisplay();
   oled.setTextSize(1);
@@ -76,6 +90,7 @@ static void display_begin() {
 // Append a token's bytes; whole-token wrap, clear+home when the screen fills,
 // flush the framebuffer once per token so text visibly appears.
 static void display_puts(const unsigned char *s, int len) {
+  if (!display_ok) return;
   if (ox + len * CW > SCR_W) { oy += CH; ox = 0; }
   if (oy + CH > SCR_H) display_home();
   for (int i = 0; i < len; i++) {
@@ -95,6 +110,7 @@ static void display_puts(const unsigned char *s, int len) {
 
 // Closing stats card shown when generation finishes.
 static void display_stats(float tok_s, float ms) {
+  if (!display_ok) return;
   oled.clearDisplay();
   oled.setTextColor(OLED_WHITE);
   oled.setTextSize(1);
@@ -129,12 +145,37 @@ static void display_stats(float tok_s, float ms) {
 static Adafruit_ST7789 tft = Adafruit_ST7789(&SPI, TFT_CS, TFT_DC, TFT_RST);
 
 static void display_home() {
+  if (!display_ok) return;
   tft.fillScreen(ST77XX_BLACK);
   tft.setCursor(2, 2);
 }
 
+// Read RDDID (command 0x04) to detect a real ST7789 on the bus.
+// An unconnected SPI MISO reads back 0x00/0xFF consistently, while a real
+// panel returns a 3-byte ID where bytes 1..3 are not all the same.
+static bool tft_probe_id() {
+  uint8_t resp[5] = {0, 0, 0, 0, 0};
+  digitalWrite(TFT_CS, LOW);
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+  SPI.transfer(0x04);                  // RDDID command
+  for (int i = 0; i < 5; i++) resp[i] = SPI.transfer(0x00);
+  SPI.endTransaction();
+  digitalWrite(TFT_CS, HIGH);
+  // skip the first dummy byte; ST7789 returns 3 meaningful ID bytes in resp[1..3]
+  uint8_t a = resp[1], b = resp[2], c = resp[3];
+  if (a == 0x00 && b == 0x00 && c == 0x00) return false;
+  if (a == 0xFF && b == 0xFF && c == 0xFF) return false;
+  return true;
+}
+
 static void display_begin() {
+  pinMode(TFT_CS, OUTPUT); digitalWrite(TFT_CS, HIGH);
   SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
+
+  // ---- SPI probe: read RDDID; if garbage / all-same, no panel connected ----
+  display_ok = tft_probe_id();
+  if (!display_ok) return;
+
   tft.init(TFT_W, TFT_H);
   tft.setRotation(0);
   tft.setTextSize(TFT_TEXTSIZE);
@@ -144,6 +185,7 @@ static void display_begin() {
 }
 
 static void display_puts(const unsigned char *s, int len) {
+  if (!display_ok) return;
   if (tft.getCursorX() + len * CHAR_W > TFT_W)
     tft.setCursor(2, tft.getCursorY() + LINE_H);
   if (tft.getCursorY() + LINE_H > TFT_H)
@@ -164,6 +206,7 @@ static void display_puts(const unsigned char *s, int len) {
 
 // Closing stats card shown when generation finishes.
 static void display_stats(float tok_s, float ms) {
+  if (!display_ok) return;
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextColor(ST77XX_GREEN, ST77XX_BLACK);
   tft.setTextSize(2);

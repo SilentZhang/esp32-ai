@@ -12,11 +12,23 @@
 #include "../common/llm.h"
 #include "vocab.h"
 
-// Set to 1 once a GMT020-02-7P (2.0" 240x320 ST7789) is wired up — see display.h.
-// Leave 0 to run serial-only (no panel needed).
+// Keep this at 1 — display_begin() now auto-detects whether a panel is physically
+// connected at boot. If nothing is wired, display_*() calls silently become no-ops
+// and the firmware runs normally over serial. Set to 0 only if you want to strip the
+// display drivers from the binary entirely (saves ~50KB of flash).
 #define USE_DISPLAY 1
 #if USE_DISPLAY
 #include "display.h"
+// Optional: let the user know detection result so missing panel is obvious.
+static void display_report() {
+  Serial.print(display_ok ? "display: panel detected (" : "display: no panel found (");
+#if DISPLAY_KIND == DISPLAY_OLED_I2C
+  Serial.print("I2C OLED");
+#else
+  Serial.print("SPI ST7789 TFT");
+#endif
+  Serial.println(")");
+}
 #endif
 
 static const int PROMPT_IDS[] = {433, 447, 259, 405}; // "Once upon a time"
@@ -145,6 +157,7 @@ void setup() {
 
 #if USE_DISPLAY
   display_begin();
+  display_report();  // 串口打印：检测到面板 / 未找到面板
 #endif
 
   // Cap head rows to the trained vocab BEFORE staging: the tokenizer learned
