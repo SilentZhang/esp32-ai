@@ -25,3 +25,4 @@ videos/
 *.MOV
 *.MP4
 build/*
+build_zh/*

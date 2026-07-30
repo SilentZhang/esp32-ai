@@ -21,6 +21,8 @@
 - [串口连接](#串口连接)
 - [PyTorch GPU 版安装（CUDA 13.0）](#pytorch-gpu-版安装cuda-130)
 - [中英文切换](#中英文切换)
+- [Flash 清除指南](#flash-清除指南卸载清空模型或固件)
+- [模型残留 FAQ](#模型残留-faq)
 - [常见问题](#常见问题)
 
 ---
@@ -96,10 +98,7 @@ uv run python src/gen_assets.py
 ⚠️ **强烈建议使用 GPU**（如 RTX 3060+），CPU 上可能需要数天。
 
 ```powershell
-uv run python src/train.py --arm ple --vocab 32768 `
-  --d-model 96 --n-layers 6 --ple-dim 128 `
-  --target-core 560000 --batch-size 16 --seq-len 256 `
-  --steps 5000 --seed 0 --tag cleandeploy
+uv run python src/train.py --arm ple --vocab 32768 --d-model 96 --n-layers 6 --ple-dim 128 --target-core 560000 --batch-size 16 --seq-len 256 --steps 5000 --seed 0 --tag cleandeploy
 ```
 
 产物：`runs/ple-cleandeploy-s0.pt`
@@ -193,16 +192,10 @@ static const int PROMPT_IDS[] = {1561, 172, 121, 249};  // 黛玉道：
 
 ```powershell
 # 编译
-& "C:\Program Files\Arduino CLI\arduino-cli.exe" compile `
-  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
-  --build-path "d:\DEV\repo\esp32-ai\build" `
-  "d:\DEV\repo\esp32-ai\firmware\esp32_llm"
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" compile --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" --build-path "d:\DEV\repo\esp32-ai\build" "d:\DEV\repo\esp32-ai\firmware\esp32_llm"
 
 # 烧录固件（到 factory 分区 0x10000）
-& "C:\Program Files\Arduino CLI\arduino-cli.exe" upload -p COM3 `
-  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
-  --input-dir "d:\DEV\repo\esp32-ai\build" `
-  "d:\DEV\repo\esp32-ai\firmware\esp32_llm"
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" upload -p COM3 --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" --input-dir "d:\DEV\repo\esp32-ai\build" "d:\DEV\repo\esp32-ai\firmware\esp32_llm"
 
 # 烧录英文模型（到 model 分区 0x110000）
 esptool --chip esp32s3 --port COM3 --baud 921600 write_flash 0x110000 firmware\model\model.bin
@@ -212,16 +205,10 @@ esptool --chip esp32s3 --port COM3 --baud 921600 write_flash 0x110000 firmware\m
 
 ```powershell
 # 编译（注意 build_zh 目录和 esp32_llm_zh 草图）
-& "C:\Program Files\Arduino CLI\arduino-cli.exe" compile `
-  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
-  --build-path "d:\DEV\repo\esp32-ai\build_zh" `
-  "d:\DEV\repo\esp32-ai\firmware\esp32_llm_zh"
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" compile --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" --build-path "d:\DEV\repo\esp32-ai\build_zh" "d:\DEV\repo\esp32-ai\firmware\esp32_llm_zh"
 
 # 烧录固件
-& "C:\Program Files\Arduino CLI\arduino-cli.exe" upload -p COM3 `
-  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
-  --input-dir "d:\DEV\repo\esp32-ai\build_zh" `
-  "d:\DEV\repo\esp32-ai\firmware\esp32_llm_zh"
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" upload -p COM3 --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" --input-dir "d:\DEV\repo\esp32-ai\build_zh" "d:\DEV\repo\esp32-ai\firmware\esp32_llm_zh"
 
 # 烧录中文模型（注意路径是 model\zh\model.bin）
 esptool --chip esp32s3 --port COM3 --baud 921600 write_flash 0x110000 firmware\model\zh\model.bin
@@ -359,6 +346,78 @@ GPU: NVIDIA GeForce RTX ...
 | 中文 | `--input-dir build_zh` + `firmware\esp32_llm_zh` | `firmware\model\zh\model.bin` |
 
 **固件和模型必须配套**：英文固件的词表（VOCAB_N=32768）和中文模型（V=4096）不匹配，烧错会触发 setup 里的 vocab 守护警告。
+
+---
+
+## Flash 清除指南（卸载/清空模型或固件）
+
+本项目使用的分区布局（16MB Flash）：
+
+| 分区名 | 起始地址 | 大小 | 内容 |
+|--------|---------|------|------|
+| nvs | `0x9000` | 20 KB | WiFi/蓝牙 NVS 设置 |
+| factory（固件） | `0x10000` | 1 MB (0x100000) | Arduino 编译产物 (bootloader + app) |
+| model（模型） | `0x110000` | 14.875 MB (0xEE0000) | model.bin（英文或中文） |
+| coredump | `0xFF0000` | 64 KB | 崩溃核心转储 |
+
+> 分区表定义见 [partitions.csv](file:///d:/DEV/repo/esp32-ai/firmware/esp32_llm/partitions.csv)。
+
+### 清除方案选择
+
+| 方案 | 命令 | 适用场景 | 影响 | 擦完后串口看到 |
+|------|------|---------|------|---------------|
+| **A. 只清模型**（最常用） | `erase_region 0x110000 0xEE0000` | 换模型、想把模型区空出来给别的项目 | 固件可照常启动，只是找不到模型（setup 提前返回） | `bad model magic` / `model partition not found` 后进入交互循环 |
+| **B. 只清固件** | `erase_region 0x10000 0x100000` | 想彻底移除本项目，但保留模型下次复用 | 模型分区完好，bootloader 仍然存在，只是无有效 app | 只有 ROM 打印 → 不断循环重启 |
+| **C. 整块 Flash 全擦** | `erase_flash` | 要把板子彻底还给别的项目、或出现分区损坏 | 包括 bootloader/分区表/NVS 全部没了，相当于新板子 | 只有 ROM 打印 → 之后完全无输出 |
+
+#### A. 只清除模型（留固件，下次直接重烧 model.bin）
+
+```powershell
+# ~30 秒
+esptool --chip esp32s3 --port COM3 --baud 921600 erase_region 0x110000 0xEE0000
+```
+
+#### B. 只清除固件（留模型）
+
+```powershell
+# ~3 秒
+esptool --chip esp32s3 --port COM3 --baud 921600 erase_region 0x10000 0x100000
+```
+
+#### C. 整块 Flash 全擦除（最彻底）
+
+```powershell
+# 16MB 全擦约 2~3 分钟
+esptool --chip esp32s3 --port COM3 --baud 921600 erase_flash
+```
+
+> 如果 `esptool` 不在 PATH，用 `py -3 -m esptool` 代替 `esptool`。
+
+### 擦除后恢复需要重新烧什么
+
+| 你选了 | 恢复只需要重新跑 |
+|--------|-----------------|
+| A 只清模型 | `esptool ... write_flash 0x110000 firmware\model\zh\model.bin`（或英文路径） |
+| B 只清固件 | `arduino-cli upload ...`（会连带烧 bootloader + 分区表 + app） |
+| C 全擦 | 先 `arduino-cli upload ...` 重建分区和固件，再 `write_flash` 模型 |
+
+---
+
+## 模型残留 FAQ
+
+### Q：放着模型在 Flash 里不管，去烧录别的项目固件，会崩或影响新固件吗？
+
+**99% 的情况完全不影响。** 按新项目的分区表分三类：
+
+| 新固件情况 | 对残留模型的影响 | 新固件运行安全？ |
+|-----------|----------------|-----------------|
+| 另一个 esp32-ai 固件（中英文互换） | model 分区原样保留，只是 magic/vocab 对不上 | ✅ 完全安全（setup 打印 warning 后 return） |
+| 用自定义分区表且 SubType 不冲突的项目 | 模型分区在新项目里根本不存在，新代码**不会去读** 0x110000 | ✅ 完全安全（就像 D 盘存了电影，C 盘换系统没事） |
+| 用默认分区表（Default / Huge APP / OTA 方案） | **0x110000 落在 ota_0 / ota_1 / SPIFFS 分区范围内**，新固件烧写时会直接覆盖掉模型 | ✅ 仍安全（覆盖时发生在烧录阶段，不是运行阶段；新固件运行完全正常，只是模型区被写脏下次要重烧） |
+
+**运行时 100% 安全，最多就是烧写时顺手把模型覆盖掉。**
+
+如果你想"干净地切换"，推荐在烧新项目前跑一次方案 A（只清 model 分区，30秒），省得那 15MB 里的模型二进制被新项目误读（不过默认分区表下，OTA 烧新固件时也会顺手把它覆盖了，所以不擦也行）。
 
 ---
 
