@@ -1,153 +1,238 @@
 # ESP32-S3 LLM 编译与烧录完整指南 (Windows 11)
 
-本文档旨在指导用户如何在 Windows 11 系统上，从零开始将 ESP32-S3 项目（28.9M 参数 LLM）编译并烧录到硬件板子上。
+本文档指导你在 Windows 11 上从零开始将 ESP32-S3 项目（28.9M 参数 LLM）编译并烧录到硬件板子上，并覆盖两条独立管线：
+
+- **英文管线**（原版）：TinyStories 语料，英文交互式故事续写
+- **中文管线**（红楼梦风格）：红楼梦 + LinDaiyu 语料，中文交互式续写
+
+两条管线的训练数据、模型权重、词表、固件 sketch **完全隔离**，互不污染。
 
 ---
 
-## 🚨 核心前提
+## 📋 目录
 
-在开始之前，请确保你拥有以下文件。项目初始状态通常是不包含预构建产物的：
-
-**必要文件**（如果缺失，请按后文步骤生成）：
-- `runs/ple-cleandeploy-s0.pt`：训练好的模型权重
-- `firmware/model/model.bin`：导出的 ESP32 模型二进制文件
-- `firmware/esp32_llm/vocab.h`：词表头文件（Token ID 到 UTF-8 映射）
-
-如果没有这些文件，你需要走“完整训练流程”。
-
----
-
-## 路径选择
-
-### 路径 A：获取预构建产物（最快）
-从项目作者或 Release 页面获取 `model.bin` 和 `vocab.h`，直接跳到“第九步：编译固件”。
-
-### 路径 B：从头训练（完整流程）
-适用于需要自定义模型或学习完整流程的用户。
+- [核心前提](#核心前提)
+- [工具链安装](#工具链安装)
+- [英文管线（TinyStories）](#英文管线tinystories)
+- [中文管线（红楼梦风格）](#中文管线红楼梦风格)
+- [编译与烧录](#编译与烧录)
+- [交互输入](#交互输入)
+- [LCD 屏幕自动检测](#lcd-屏幕自动检测)
+- [串口连接](#串口连接)
+- [PyTorch GPU 版安装（CUDA 13.0）](#pytorch-gpu-版安装cuda-130)
+- [中英文切换](#中英文切换)
+- [常见问题](#常见问题)
 
 ---
 
-## 详细步骤 (Windows 11)
+## 核心前提
 
-### 第一步：安装基础工具链
+项目初始状态不含预构建产物。你需要以下文件之一才能烧录运行：
+
+| 管线 | 必要文件 | 生成方式 |
+|------|---------|---------|
+| 英文 | `firmware/model/model.bin` + `firmware/esp32_llm/vocab.h` | 走 [英文管线](#英文管线tinystories) |
+| 中文 | `firmware/model/zh/model.bin` + `firmware/esp32_llm_zh/zh/vocab.h` | 走 [中文管线](#中文管线红楼梦风格) |
+
+如果只想快速跑起来，可从 Release 页面获取预构建的 `model.bin` 和 `vocab.h`，跳过训练直接到 [编译与烧录](#编译与烧录)。
+
+---
+
+## 工具链安装
 
 ```powershell
-# 1. 安装 Python 3.12+ (建议 3.13)
-# 从 https://www.python.org/downloads/ 下载，或使用 winget
+# 1. Python 3.12+（建议 3.13）
 winget install Python.Python.3.13
-python --version  # 验证
+python --version
 
-# 2. 安装 uv (Python 包管理器，比 pip 更快)
+# 2. uv（Python 包管理器）
 pip install uv
 
-# 3. 安装 Arduino CLI
-# 从 https://github.com/arduino/arduino-cli/releases 下载 Windows 版本
-# 或使用 winget
+# 3. Arduino CLI
 winget install ArduinoSA.CLI
 
-# 4. 安装 ESP32 Arduino 核心
+# 4. ESP32 Arduino 核心（3.3.10+）
 arduino-cli core install esp32:esp32@3.3.10
 
-# 5. 安装 esptool (用于烧录模型分区)
+# 5. esptool（烧录模型分区用）
 pip install esptool
+
+# 6. （可选）LCD 屏幕驱动库
+arduino-cli lib install "Adafruit GFX Library"
+arduino-cli lib install "Adafruit SH110X"
 ```
 
-### 第二步：准备 Python 环境
+准备 Python 环境：
 
 ```powershell
 cd d:\DEV\repo\esp32-ai
 uv sync
 ```
 
-### 第三步：下载数据并训练词表
+---
+
+## 英文管线（TinyStories）
+
+### 1. 下载数据 + 训练 BPE 词表 + 生成 token bin
 
 ```powershell
-# 下载 TinyStories 数据集并训练 BPE 词表
 uv run python data/prepare.py --vocab 32768
 ```
-这将生成：
-- `data/bpe32768.json`
-- `data/train.bin`, `data/val.bin`
 
-### 第四步：生成设备端词表头文件
+产物：`data/bpe32768.json`、`data/train.bin`、`data/val.bin`
+
+### 2. 生成设备端词表头文件
 
 ```powershell
 uv run python src/gen_assets.py
 ```
-生成 `firmware/esp32_llm/vocab.h`
 
-### 第五步：训练模型
+产物：`firmware/esp32_llm/vocab.h`、`firmware/esp32_llm/vocab_encode.h`
 
-⚠️ **此步骤强烈建议使用 GPU (如 RTX 3060+)，CPU 上可能需要数天**
+控制台会打印 `Once upon a time` 的 token ids，英文版 ino 里已硬编码好，无需手动替换。
+
+### 3. 训练模型
+
+⚠️ **强烈建议使用 GPU**（如 RTX 3060+），CPU 上可能需要数天。
 
 ```powershell
-# 训练 PLE 模型 (Deploy 配置)
-uv run python src/train.py --arm ple --vocab 32768 --d-model 96 --n-layers 6 --ple-dim 128 --target-core 560000 --batch-size 16 --seq-len 256 --steps 5000 --seed 0 --tag cleandeploy
+uv run python src/train.py --arm ple --vocab 32768 `
+  --d-model 96 --n-layers 6 --ple-dim 128 `
+  --target-core 560000 --batch-size 16 --seq-len 256 `
+  --steps 5000 --seed 0 --tag cleandeploy
 ```
-训练完成后生成 `runs/ple-cleandeploy-s0.pt`
 
-### 第六步：导出模型
+产物：`runs/ple-cleandeploy-s0.pt`
+
+### 4. 导出模型
 
 ```powershell
 uv run python src/export.py ple-cleandeploy-s0
 ```
-生成：
-- `firmware/model/model.bin` (14.9MB)
-- `firmware/model/golden.txt`
 
-### 第七步：主机端验证（可选）
+产物：`firmware/model/model.bin`（14.9MB）、`firmware/model/golden.txt`
 
-验证 C 推理代码与 PyTorch 结果一致，**可跳过**。
+---
 
-### 第八步：修改固件配置
+## 中文管线（红楼梦风格）
 
-在 `firmware/esp32_llm/esp32_llm.ino` 中，根据你的硬件修改：
+中文管线是独立于英文管线的完整流程，所有产物落在 `data/zh/`、`runs/zh/`、`firmware/model/zh/`、`firmware/esp32_llm_zh/` 下，**不修改任何英文文件**。
 
-- **如果你没有 OLED 屏幕**，将 `USE_DISPLAY` 改为 0：
-  ```c
-  #define USE_DISPLAY 0
-  ```
+### 设计思路
 
-- **如果你有屏幕**，需安装 Adafruit 库：
-  ```powershell
-  arduino-cli lib install "Adafruit GFX Library"
-  arduino-cli lib install "Adafruit SH110X"
-  ```
+用《红楼梦》前 80 回（3.2MB / 54 万字）训 BPE 词表 + 预训练，再用 LinDaiyu 语料精调，得到一个"宝黛口吻模仿器"。28.9M 参数刚好够记住风格，又不会大到训不动。
 
-### 第九步：编译固件
+### 1. 下载语料 + jsonl 转文本 + 训练中文 BPE + 生成 token bin
 
 ```powershell
-arduino-cli compile `
-  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
-  --build-property compiler.optimization_flags=-O3 `
-  --build-path "%TEMP%\esp32-llm-build" `
-  firmware\esp32_llm
+uv run python data/zh/prepare_zh.py --vocab 4096
 ```
 
-### 第十步：烧录到 ESP32-S3
+这一步会：
+- 从 GitHub 下载《红楼梦》全文 → `data/zh/honglou.txt`
+- 从 HuggingFace 下载 `LinDaiyu.jsonl` → 转成纯文本 `data/zh/lindaiyu.txt`
+- 清洗文本、分割章节
+- 训练中文 BPE 词表 → `data/zh/bpe_zh4096.json`
+- 生成训练/验证 token bin → `data/zh/train_zh4096.bin`、`data/zh/val_zh4096.bin`
+
+### 2. 训练中文模型
 
 ```powershell
-# 1. 查找 COM 端口 (假设为 COM3)
-arduino-cli board list
+uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 3000
+```
 
-# 2. 烧录固件
-arduino-cli upload `
-  -p COM3 `
+默认超参数已针对中文小语料调整（`batch-size 16`、`seq-len 128`、`steps 3000`），无需显式传入。
+
+产物：`runs/zh/ple-honglou-s0.pt`
+
+> **两阶段训练**（先红楼梦预训练 2000 步，再 LinDaiyu 精调 1000 步）：
+> ```powershell
+> uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou-pre --steps 2000
+> uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 1000 --resume ple-honglou-pre-s0
+> ```
+
+### 3. 导出中文模型
+
+```powershell
+uv run python src/export_zh.py ple-honglou-s0
+```
+
+产物：`firmware/model/zh/model.bin`、`firmware/model/zh/golden.txt`
+
+> 不会覆盖英文的 `firmware/model/model.bin`。
+
+### 4. 生成中文词表头文件
+
+```powershell
+uv run python src/gen_assets.py --zh --vocab 4096
+```
+
+产物：`firmware/esp32_llm_zh/zh/vocab.h`、`firmware/esp32_llm_zh/zh/vocab_encode.h`
+
+控制台会打印类似输出：
+```
+prompt "黛玉道：" -> 4 ids: [1561, 172, 121, 249]
+
+Paste into the zh sketch PROMPT_IDS[]:
+static const int PROMPT_IDS[] = {1561, 172, 121, 249};
+```
+
+### 5. 替换 PROMPT_IDS
+
+把上一步打印的 `PROMPT_IDS[]` 那行复制到 [firmware/esp32_llm_zh/esp32_llm_zh.ino](file:///d:/DEV/repo/esp32-ai/firmware/esp32_llm_zh/esp32_llm_zh.ino) 第 49 行，替换掉占位的 `{0}`：
+
+```cpp
+static const int PROMPT_IDS[] = {1561, 172, 121, 249};  // 黛玉道：
+```
+
+---
+
+## 编译与烧录
+
+### 英文固件
+
+```powershell
+# 编译
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" compile `
   --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
-  --input-dir "%TEMP%\esp32-llm-build" `
-  firmware\esp32_llm
+  --build-path "d:\DEV\repo\esp32-ai\build" `
+  "d:\DEV\repo\esp32-ai\firmware\esp32_llm"
 
-# 3. 烧录模型到模型分区
-esptool.py --chip esp32s3 --port COM3 --baud 921600 write_flash 0x110000 firmware\model\model.bin
+# 烧录固件（到 factory 分区 0x10000）
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" upload -p COM3 `
+  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
+  --input-dir "d:\DEV\repo\esp32-ai\build" `
+  "d:\DEV\repo\esp32-ai\firmware\esp32_llm"
 
-# 4. 打开串口监视器查看输出
-arduino-cli monitor -p COM3 --config baudrate=115200
+# 烧录英文模型（到 model 分区 0x110000）
+esptool --chip esp32s3 --port COM3 --baud 921600 write_flash 0x110000 firmware\model\model.bin
+```
+
+### 中文固件
+
+```powershell
+# 编译（注意 build_zh 目录和 esp32_llm_zh 草图）
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" compile `
+  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
+  --build-path "d:\DEV\repo\esp32-ai\build_zh" `
+  "d:\DEV\repo\esp32-ai\firmware\esp32_llm_zh"
+
+# 烧录固件
+& "C:\Program Files\Arduino CLI\arduino-cli.exe" upload -p COM3 `
+  --fqbn "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,DebugLevel=info" `
+  --input-dir "d:\DEV\repo\esp32-ai\build_zh" `
+  "d:\DEV\repo\esp32-ai\firmware\esp32_llm_zh"
+
+# 烧录中文模型（注意路径是 model\zh\model.bin）
+esptool --chip esp32s3 --port COM3 --baud 921600 write_flash 0x110000 firmware\model\zh\model.bin
 ```
 
 ### 预期启动输出
 
+英文：
 ```
-=== ESP32-S3 PLE TinyLM ===
+=== ESP32-S3 PLE TinyLM (interactive) ===
+type a story prompt and press Enter to generate.
 model: V=32768 D=96 L=6 H=4 F=66 P=128  (mapped 15.6 MB)
 head staged int8: 2.53 MB
 PSRAM free after alloc: 5100 KB
@@ -157,48 +242,160 @@ PSRAM free after alloc: 5100 KB
 throughput: 9.50 tok/s   (102.9 ms/token)
 ```
 
+中文：
+```
+=== ESP32-S3 PLE TinyLM (zh / 红楼梦风格, interactive) ===
+type a Chinese story prompt and press Enter to generate.
+model: V=4096 D=96 L=6 H=4 F=66 P=128  (mapped 15.6 MB)
+head staged int8: 0.32 MB
+PSRAM free after alloc: 5100 KB
+
+>>> 黛玉道：...
+--- 200 tokens in 21.05 s ---
+throughput: 9.50 tok/s   (102.9 ms/token)
+```
+
+> 如果看到 `WARNING: flash model vocab V=... != vocab.h VOCAB_N=...`，说明烧错了模型 .bin（英文模型烧到了中文固件，或反之）。按 [中英文切换](#中英文切换) 重新烧录对应文件。
+
 ---
 
-## PyTorch GPU 版 (CUDA 13.0) 安装
+## 交互输入
 
-如果你已经下载了 `torch-2.13.0+cu130-cp313-cp313-win_amd64.whl`，按以下步骤安装：
+固件启动后会先跑一次内置 demo prompt，然后进入交互模式：串口出现 `? ` 提示符，你输入一行文本按 Enter，模型会以该文本为开头续写 200 个 token。
 
-### 1. 确认文件信息
-文件名 `cp313` 表示需要 **Python 3.13**，`cu130` 表示 **CUDA 13.0**。
+```
+? Once upon a time there was a little dog
 
-### 2. 创建虚拟环境
+>>> Once upon a time there was a little dog who lived in a big house...
+
+? 黛玉道
+
+>>> 黛玉道：你且去罢，我也要歇息了...
+```
+
+- **输入**：UTF-8 文本，一行一个 prompt，Enter 触发生成
+- **退格**：支持（`\b` 或 `DEL`）
+- **空行**：直接重新提示
+- **行缓冲区大小**：英文 256 字节，中文 512 字节（CJK UTF-8 约 3 字节/字）
+- **编码**：片上 `encode_text()` 用贪心最长匹配 BPE，和训练时 tokenizer 行为一致
+
+---
+
+## LCD 屏幕自动检测
+
+**无需修改任何宏定义。** [display.h](file:///d:/DEV/repo/esp32-ai/firmware/esp32_llm/display.h) 在 `display_begin()` 时会自动探测 I2C/SPI 面板是否物理连接：
+
+- **有屏幕**：正常显示，文本同时输出到串口和屏幕
+- **无屏幕**：`display_ok` 标志为 false，所有 `display_*()` 调用变成空操作，固件通过串口正常运行
+
+启动时串口会打印检测结果：
+```
+display: panel detected (I2C OLED)
+```
+或
+```
+display: no panel found (I2C OLED)
+```
+
+`USE_DISPLAY` 宏保持为 1 即可。只有当你想把显示驱动从二进制中完全剥离（省约 50KB flash）时才设为 0。
+
+---
+
+## 串口连接
+
+ESP32-S3 有两个 USB 接口，固件配置为 `USBMode=hwcdc`（使用 USB_OTG 外设）：
+
+- **用 OTG 端口**（推荐）：连板子上标有 OTG 的 USB 口，串口可正常输出
+- **用 UART 端口**：只能看到 ESP-ROM 启动信息，看不到应用层输出
+
+```powershell
+# 查看串口
+arduino-cli board list
+
+# 打开串口监视器
+arduino-cli monitor -p COM3 --config baudrate=115200
+```
+
+如果串口只输出 `ESP-ROM:esp32s3-20210327 ...` 后就没反应，说明你连的是 UART 端口，换到 OTG 端口即可。
+
+---
+
+## PyTorch GPU 版安装（CUDA 13.0）
+
+如果已下载 `torch-2.13.0+cu130-cp313-cp313-win_amd64.whl`，按以下步骤安装（`cp313` = Python 3.13，`cu130` = CUDA 13.0）：
 
 ```powershell
 cd d:\DEV\repo\esp32-ai
 python -m venv .venv
 .venv\Scripts\activate
-```
 
-### 3. 安装本地 wheel
-
-```powershell
 pip install d:\DEV\repo\esp32-ai\torch-2.13.0+cu130-cp313-cp313-win_amd64.whl
 ```
 
-### 4. 验证安装
+验证：
 
 ```powershell
 python -c "import torch; print(f'PyTorch: {torch.__version__}'); print(f'CUDA: {torch.cuda.is_available()}'); print(f'GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"N/A\"}')"
 ```
 
-### 预期输出
+预期输出：
 ```
 PyTorch: 2.13.0+cu130
 CUDA: True
 GPU: NVIDIA GeForce RTX ...
 ```
 
-如果 CUDA 为 False，请检查 NVIDIA 驱动是否为最新版本（需 ≥ 580.x）。
+如果 CUDA 为 False，检查 NVIDIA 驱动版本（需 ≥ 580.x），可用 `nvidia-smi` 查看。
+
+---
+
+## 中英文切换
+
+中英文模型**共用同一个 model 分区**（0x110000），切换时只需重新烧录对应的 .bin 和固件：
+
+| 切换到 | 烧录固件 | 烧录模型 |
+|--------|---------|---------|
+| 英文 | `--input-dir build` + `firmware\esp32_llm` | `firmware\model\model.bin` |
+| 中文 | `--input-dir build_zh` + `firmware\esp32_llm_zh` | `firmware\model\zh\model.bin` |
+
+**固件和模型必须配套**：英文固件的词表（VOCAB_N=32768）和中文模型（V=4096）不匹配，烧错会触发 setup 里的 vocab 守护警告。
 
 ---
 
 ## 常见问题
 
-1. **找不到 COM 端口**：确保 ESP32-S3 已通过 USB 连接，安装 CH340 或 CP210x 驱动。
-2. **编译失败**：检查 `PARTITIONS.CSV` 路径是否正确，PSRAM 模式是否启用。
-3. **CUDA 不可用**：确认驱动版本，可使用 `nvidia-smi` 检查。
+### 1. 串口只输出 ESP-ROM 信息就没了
+
+连的是 UART 端口。ESP32-S3 有两个 USB 口，固件用 `USBMode=hwcdc`（USB_OTG 外设），必须连 **OTG 端口**才能看到应用层输出。
+
+### 2. 找不到 COM 端口
+
+确保 ESP32-S3 已通过 USB 连接，安装 CH340 或 CP210x 驱动。用 `arduino-cli board list` 查看。
+
+### 3. WARNING: flash model vocab V=... != vocab.h VOCAB_N=...
+
+烧错了模型。英文固件配英文模型，中文固件配中文模型，按 [中英文切换](#中英文切换) 重新烧录。
+
+### 4. 编译报 cannot convert 'float' to 'void (*)(...'
+
+中文固件 [esp32_llm_zh.ino](file:///d:/DEV/repo/esp32-ai/firmware/esp32_llm_zh/esp32_llm_zh.ino) 的函数签名和 [llm.h](file:///d:/DEV/repo/esp32-ai/firmware/common/llm.h) 不匹配。确保 zh ino 是英文 ino 的精确拷贝（只改 include 路径、PROMPT_IDS、LINE_BUF_CHARS），不要手写函数体。
+
+### 5. 'uv' 命令未找到
+
+uv 不在 PATH 里。可用 `py -3` 代替：
+```powershell
+py -3 data/zh/prepare_zh.py --vocab 4096
+py -3 src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 3000
+```
+
+### 6. PowerShell 不支持 &&
+
+PowerShell 5 不支持 `&&`。用 `;` 分隔命令，或用 `$LASTEXITCODE -eq 0` 判断前一条是否成功。
+
+### 7. CUDA 不可用
+
+确认 NVIDIA 驱动版本 ≥ 580.x，用 `nvidia-smi` 查看。CUDA 13.0 需要较新的驱动。
+
+### 8. PSRAM alloc failed
+
+模型太大或 PSRAM 未启用。检查 FQBN 里 `PSRAM=opi` 和 `FlashSize=16M` 是否正确，以及中文模型 `firmware/model/zh/model.bin` 是否超过分区大小（14.81MB）。
