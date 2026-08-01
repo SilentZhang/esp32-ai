@@ -11,9 +11,16 @@ recommended in the "小而美" plan:
   --steps 3000      (2000 pretrain-equivalent + 1000 style-finetune-equivalent
                      on the merged honglou+lindaiyu corpus)
 
+HARD BUDGET (the model.bin after export must fit the 14 MB cap):
+  export_zh.py will REFUSE to write if model.bin exceeds 14 MB. train_zh.py
+  pre-computes the same size estimate here and aborts with a clear error if
+  the user's (V, d_model, n_layers, ple_dim, ffn_hidden) config overshoots.
+  The default super-tiny config (V=4096, D=128, L=6, PLE=64, H=4) sits well
+  under the cap.
+
 Usage:
   uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 3000
-  uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 1000 \\
+  uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 1000 \
       --resume ple-honglou-s0   # two-phase: continue from a checkpoint
 """
 
@@ -31,6 +38,80 @@ from model import Config, TinyLM, make_model
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "..", "data", "zh")   # <-- Chinese corpus
 RUNS = os.path.join(HERE, "..", "runs", "zh")   # <-- Chinese checkpoints
+
+# Matches GROUP=128 in src/export_zh.py / src/export.py. Any change here must
+# stay in sync with the exporter's group-wise int4 packing constant.
+QUANT_GROUP = 128
+# Must match `partitions.csv` model partition size minus a safety margin.
+# partitions.csv allocates 0xEE0000 bytes = 15630336 bytes (14.91 MB). We
+# require < 14 MB so we keep room for future firmware features without
+# rebuilding the partition layout.
+MAX_MODEL_BIN_BYTES = 14 * 1024 * 1024  # 14,680,064  (14.00 MB)
+
+
+# ==========================================================================
+# Exported model.bin size estimator.
+# ==========================================================================
+# The PLE1 file format (see export_zh.py) is, in order:
+#   HEADER          10 * int32 + 1 float32         = 44 bytes
+#   per QUANT tensor: 1 int32 GROUP marker
+#                     + R*ceil(C/2)   int4 codes   (packed 2-per-byte, ragged)
+#                     + R*ceil(C/G)*2 fp16 scales
+#   per FP32 tensor:  R*C*4 bytes (raw fp32)
+# The tensors and their shapes come from export.py / export_zh.py's fixed
+# plan:
+#   tok_emb          (V, D)         quant
+#   ple_model_proj   (D, L*P)       quant
+#   ple_proj_norm    (L*P,)         fp32
+#   ple_table        (V, L*P)       quant
+#   per layer: attn_norm (D) fp32
+#                attn_qkv (D, 3D)   quant
+#                attn_proj (D, D)   quant
+#                ffn_norm (D) fp32
+#                ffn_gate (D, F)    quant
+#                ffn_up   (D, F)    quant
+#                ffn_down (F, D)    quant
+#                ple_gate (D, P)    quant
+#                ple_proj (P, D)    quant
+#                ple_norm (D)       fp32
+#   out_norm (D) fp32
+
+def _i4(R, C, G=QUANT_GROUP):
+    """Bytes for a single quant (R, C) tensor: GROUP int32 marker + codes + scales."""
+    codes = R * ((C + 1) // 2)
+    ng = (C + G - 1) // G
+    scales = R * ng * 2
+    return 4 + codes + scales
+
+def _f32(R, C=1):
+    return R * C * 4
+
+
+def model_bin_bytes(cfg: Config) -> int:
+    """Exact upper-bound size estimate for the PLE1-exported model.bin.
+    Raises ValueError for arm != ple because export_zh.py only supports ple."""
+    V, D, L, P, F = cfg.vocab_size, cfg.d_model, cfg.n_layers, cfg.ple_dim, cfg.ffn_hidden
+    # Header + rope_theta float
+    hdr = 10 * 4 + 4
+    total = hdr
+    LP = L * P
+    total += _i4(V, D)                      # tok_emb
+    total += _i4(D, LP)                     # ple_model_proj
+    total += _f32(LP)                       # ple_proj_norm
+    total += _i4(V, LP)                     # ple_table
+    for _ in range(L):
+        total += _f32(D)                    # attn_norm
+        total += _i4(D, 3 * D)              # attn_qkv
+        total += _i4(D, D)                  # attn_proj
+        total += _f32(D)                    # ffn_norm
+        total += _i4(D, F)                  # ffn_gate
+        total += _i4(D, F)                  # ffn_up
+        total += _i4(F, D)                  # ffn_down
+        total += _i4(D, P)                  # ple_gate
+        total += _i4(P, D)                  # ple_proj
+        total += _f32(D)                    # ple_norm
+    total += _f32(D)                        # out_norm
+    return total
 
 
 def get_device():
@@ -112,6 +193,27 @@ def main():
     model = make_model(args.arm, args.target_core, base, fixed_ffn=args.fixed_ffn).to(device)
     budget = model.param_budget()
     cfg = model.cfg
+
+    # ---- 14 MB model.bin HARD CAP CHECK (export_zh.py will refuse) ----
+    if args.arm == "ple":
+        est = model_bin_bytes(cfg)
+        head_mb = cfg.vocab_size * cfg.d_model / 1e6  # rough sanity
+        print(f"[size-check] arm=ple V={cfg.vocab_size} D={cfg.d_model} "
+              f"L={cfg.n_layers} PLE={cfg.ple_dim} FFN={cfg.ffn_hidden} "
+              f"-> est. model.bin = {est / 1024 / 1024:.2f} MB "
+              f"(hard cap {MAX_MODEL_BIN_BYTES / 1024 / 1024:.0f} MB)")
+        if est > MAX_MODEL_BIN_BYTES:
+            raise SystemExit(
+                f"\n  ERROR: estimated model.bin = {est/1024/1024:.2f} MB > "
+                f"the 14 MB hard cap. export_zh.py will REFUSE to write.\n"
+                f"  Reduce --vocab (currently {cfg.vocab_size}) or --d-model "
+                f"or --n-layers or --ple-dim.\n"
+                f"  Suggestion: use --vocab <= 16384 with D=128 L=6, or "
+                f"--vocab <= 8192 if you push D=192 L=8 etc."
+            )
+    else:
+        print(f"[size-check] arm={args.arm!r} -- size-check skipped (only ple "
+              f"is exportable via export_zh.py).")
 
     # ---- Optionally resume from a previous checkpoint --------------------
     start_step = 0

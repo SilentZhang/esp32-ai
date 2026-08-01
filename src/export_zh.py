@@ -29,6 +29,14 @@ OUT = os.path.join(HERE, "..", "firmware", "model", "zh")
 MAGIC = 0x504C4531  # "PLE1"  -- same as export.py; C loader already checks this
 GROUP = 128
 
+# HARD 14 MB budget on the final flat binary. Matches train_zh.py's
+# MAX_MODEL_BIN_BYTES so the upfront check there stays in sync with the
+# exporter's actual gate. partitions.csv allocates 0xEE0000 bytes (14.91 MB)
+# to the 'model' partition, but the user asked for 14 MB max as headroom for
+# firmware-side features. We FAIL (not just warn) so users who misconfigure
+# training don't end up with a binary they can't flash.
+MAX_MODEL_BIN_BYTES = 14 * 1024 * 1024
+
 # Tokenizer path (used only to translate the Chinese golden prompt into ids).
 TOK_PATH = os.path.join(HERE, "..", "data", "zh", "bpe_zh{V}.json")
 
@@ -164,12 +172,30 @@ def main():
             else:
                 _, _, _, arr, _ = entry
                 f.write(arr.tobytes())
-    size_mb = os.path.getsize(bin_path) / 1e6
-    print(f"\nwrote {bin_path}  ({size_mb:.2f} MB)  {len(plan)} tensors")
-    if size_mb > 14.81:
-        print(f"WARNING: binary is LARGER than the 14.81 MB 'model' partition!")
-        print(f"  Either shrink the model (smaller vocab, ple_dim, or d_model) or")
-        print(f"  expand partitions.csv 'model' size.")
+    actual = os.path.getsize(bin_path)
+    size_mb = actual / 1e6
+    limit_mb = MAX_MODEL_BIN_BYTES / 1e6
+    print(f"\nwrote {bin_path}  ({size_mb:.2f} / {limit_mb:.2f} MB)  {len(plan)} tensors")
+    if actual > MAX_MODEL_BIN_BYTES:
+        # Delete the oversized file so the user doesn't accidentally flash it.
+        try:
+            os.remove(bin_path)
+        except OSError:
+            pass
+        raise SystemExit(
+            f"\n  ERROR: model.bin = {size_mb:.2f} MB exceeds the 14.00 MB "
+            f"HARD CAP (firmware partition reserves 14.91 MB, but user "
+            f"requires <= 14 MB for other firmware features).\n"
+            f"  You must RE-TRAIN with smaller params:\n"
+            f"    V  = {cfg.vocab_size}  (reduce with --vocab, e.g. 8192)\n"
+            f"    D  = {cfg.d_model}\n"
+            f"    L  = {cfg.n_layers}\n"
+            f"    PLE= {cfg.ple_dim}\n"
+            f"    FFN= {cfg.ffn_hidden}\n"
+            f"  See train_zh.py [size-check] printout for exact MB estimate."
+        )
+    if actual > 0.98 * MAX_MODEL_BIN_BYTES:
+        print(f"WARNING: binary is within 2% of the 14.00 MB cap.")
 
     # Tie head (same dequantized tok_emb) before running golden.
     if "head.weight" in dq_sd:

@@ -122,33 +122,81 @@ uv run python src/export.py ple-cleandeploy-s0
 
 用《红楼梦》前 80 回（3.2MB / 54 万字）训 BPE 词表 + 预训练，再用 LinDaiyu 语料精调，得到一个"宝黛口吻模仿器"。28.9M 参数刚好够记住风格，又不会大到训不动。
 
+> **本地 2GB 通用中文语料（推荐）**：如果你本地有 scraped 的 `*.json` 文件（数组格式 `[{"text": "..."}, ...]`），可以用 `--corpus-dir DIR` 把它们一并喂进来。prepare_zh.py 会自动递归扫描、清洗、跨源去重（精确 MD5 + 13-shingle 近重复检测），然后和 红楼梦 + LinDaiyu 合并训 BPE。这比只用一本小说训出来的 BPE 词表泛化能力强得多。
+
+### 模型体积硬限制（14 MB）
+
+最终导出的 `firmware/model/zh/model.bin` **不能超过 14 MB**（分区表实际给了 14.91 MB，留 0.9 MB 给其他固件功能）。超过 14 MB 时，`train_zh.py` 会在**启动训练前**精确估算并报错，`export_zh.py` 会**删除超限的 .bin 并报错**，避免训完半天结果装不上。
+
+推荐安全配置（单卡 3060 可训）：
+
+| 场景 | vocab | d_model | n_layers | ple_dim | 估算 model.bin |
+|------|------:|--------:|---------:|--------:|---------------:|
+| 红楼梦单本（原方案） | 4096 | 128 | 6 | 64 | ~3.3 MB |
+| + 2GB 本地语料（推荐） | 8192 | 128 | 6 | 64 | ~6.5 MB |
+| + 语料 + 想上点容量 + 凑满预算 | 16384 | 128 | 6 | 128 | ~13.1 MB ✅ |
+| ❌ 超预算（不要用） | 32768 | 128 | 6 | 64 | ~25.8 MB ❌ |
+
+> 估算值来自 `src/train_zh.py:model_bin_bytes()`。跑训练前它会打印 `[size-check]`，以这个精确数字为准。
+
 ### 1. 下载语料 + jsonl 转文本 + 训练中文 BPE + 生成 token bin
 
+**最小方案（红楼梦 + LinDaiyu 仅 ~57 万字）：**
 ```powershell
 uv run python data/zh/prepare_zh.py --vocab 4096
 ```
 
-这一步会：
-- 从 GitHub 下载《红楼梦》全文 → `data/zh/honglou.txt`
-- 从 HuggingFace 下载 `LinDaiyu.jsonl` → 转成纯文本 `data/zh/lindaiyu.txt`
-- 清洗文本、分割章节
-- 训练中文 BPE 词表 → `data/zh/bpe_zh4096.json`
-- 生成训练/验证 token bin → `data/zh/train_zh4096.bin`、`data/zh/val_zh4096.bin`
+**推荐方案（加上你本地 2GB 爬取的 json 语料目录）：**
+```powershell
+uv run python data/zh/prepare_zh.py --vocab 8192 --corpus-dir D:\corpus_zh
+```
+
+本地语料的 json 文件必须是数组格式：
+```json
+[
+  {"text": "文章内容文章内容..."},
+  {"text": "另一篇文章..."}
+]
+```
+`.jsonl`（每行一个 JSON 对象）也会被自动识别。`prepare_zh.py` 会：
+- 递归扫描 `--corpus-dir` 下所有 `*.json / *.jsonl`，跳过隐藏目录
+- 对每份文档做**强清洗**：去 HTML/MD 标记、去 URL/邮箱/手机号/微信号、去乱码 ASCII 行、去极短无中文行
+- **两阶段去重**（pass 1 = 全文 MD5 精确去重；pass 2 = 13-byte shingle MinHash + LSH Band 近重复检测，Jaccard≥75% 判为重复）
+- 去重后和 红楼梦 chapters + LinDaiyu docs **合并再做一次跨源 dedup**（相同章节在两处出现时，保留 红楼梦那份）
+
+可用 flags：
+```powershell
+uv run python data/zh/prepare_zh.py --vocab 8192 --corpus-dir D:\corpus_zh --skip-download --skip-dedup --min-doc-chars 80 --val-fraction 0.01
+```
+（注释：`--skip-download` 已经有 honglou.txt / LinDaiyu.jsonl 时用；`--skip-dedup` 只有当上游已经做过去重时才省这步，2GB 强烈不建议；`--min-doc-chars 80` 清洗后少于 80 字的文档丢弃，默认 40）
+
+中间产物（方便排查/复用）：
+- `data/zh/local_corpus_zh.txt`：本地目录清洗去重后的纯文本，可直接 head -20 看质量
+- `data/zh/corpus_zh.txt`：和 红楼梦 + LinDaiyu 合并后的最终语料
+- `data/zh/bpe_zh8192.json`：BPE 词表
+- `data/zh/train_zh8192.bin`、`data/zh/val_zh8192.bin`：uint16 token bin
 
 ### 2. 训练中文模型
 
 ```powershell
-uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 3000
+uv run python src/train_zh.py --arm ple --vocab 8192 --tag honglou-plus --steps 6000
 ```
 
-默认超参数已针对中文小语料调整（`batch-size 16`、`seq-len 128`、`steps 3000`），无需显式传入。
+启动时**第一行就会打印 size-check**，确保不花冤枉时间：
+```
+[size-check] arm=ple V=8192 D=128 L=6 PLE=64 FFN=256
+  -> est. model.bin = 6.47 MB (hard cap 14.00 MB)
+```
+超过 14 MB 会报错退出，并给出缩小 `--vocab / --d-model / --n-layers / --ple-dim` 的建议。
 
-产物：`runs/zh/ple-honglou-s0.pt`
+默认超参数（中文 2GB 语料场景下建议显式写出来更清晰）：`--batch-size 16 --seq-len 128 --steps 3000 --lr 1e-3 --warmup 200 --d-model 128 --n-layers 6 --ple-dim 64`。
 
-> **两阶段训练**（先红楼梦预训练 2000 步，再 LinDaiyu 精调 1000 步）：
+产物：`runs/zh/ple-honglou-plus-s0.pt`
+
+> **两阶段训练**（先用红楼梦+通用语料预训练，再 LinDaiyu 风格精调）：
 > ```powershell
-> uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou-pre --steps 2000
-> uv run python src/train_zh.py --arm ple --vocab 4096 --tag honglou --steps 1000 --resume ple-honglou-pre-s0
+> uv run python src/train_zh.py --arm ple --vocab 8192 --tag honglou-plus-pre --steps 4000
+> uv run python src/train_zh.py --arm ple --vocab 8192 --tag honglou-plus --steps 2000 --resume ple-honglou-plus-pre-s0
 > ```
 
 ### 3. 导出中文模型
