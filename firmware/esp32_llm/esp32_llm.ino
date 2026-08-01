@@ -18,6 +18,7 @@
 #define LLM_PROFILE 1
 #define LLM_PROFILE_NOW() esp_timer_get_time()
 #include "../common/llm.h"
+#include "../common/wifi_server.h"   // WiFi HTTP server (capture drain lives here)
 #include "vocab.h"
 #include "vocab_encode.h"       // encode_text() / greedy-longest-match tables
 
@@ -54,6 +55,10 @@ static void emit(int tok) {
   if (tok >= VOCAB_N) return;
   const unsigned char *bytes = VOCAB_BLOB + VOCAB_OFF[tok];
   int len = VOCAB_OFF[tok + 1] - VOCAB_OFF[tok];
+  // HTTP response capture: when a web request is in flight, drain the decoded
+  // bytes here so they become the response body. Unconditional (unlike Serial
+  // below) so a request never loses output to a full USB-CDC buffer.
+  if (wifi_capturing) wifi_capture_buf.concat(bytes, len);
   // Non-blocking: when no host is draining the USB-CDC buffer (running as a
   // standalone gadget on the display), skip the write instead of stalling the
   // whole generation once the TX buffer fills.
@@ -278,6 +283,23 @@ static void serial_consume_line() {
   }
 }
 
+// ---- HTTP prompt handler (WiFi server callback) ----------------------------
+// Tokenize the prompt, run on-device generation while capturing emit() output
+// to wifi_capture_buf, and return it as the HTTP response body. The response is
+// the prompt echo followed by the greedy continuation -- exactly what the
+// serial path would print between ">>> " and the stats line.
+static String handle_http_prompt(const String &prompt) {
+  int n_ids = encode_text(prompt.c_str(), prompt.length(), ids_buf, PROMPT_MAX_TOKS);
+  if (n_ids <= 0) return String("(could not encode prompt)\n");
+  wifi_capture_buf = "";
+  wifi_capturing = true;
+  run_generation(ids_buf, n_ids);
+  wifi_capturing = false;
+  String out = wifi_capture_buf;
+  wifi_capture_buf = "";
+  return out;
+}
+
 // ---- setup / loop ----------------------------------------------------------
 void setup() {
   Serial.begin(115200);
@@ -341,9 +363,13 @@ void setup() {
 
   // After the first run, wait for the user to type lines on Serial.
   prompt_interactive_reset();
+
+  // Bring up the WiFi HTTP server (STA if secrets.h is configured, else AP).
+  wifi_server_begin(handle_http_prompt);
 }
 
 void loop() {
   serial_consume_line();
+  wifi_server_loop();
   delay(5);  // soft yield; USB CDC / task WDTs are fine at this cadence
 }

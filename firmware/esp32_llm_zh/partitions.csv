@@ -1,5 +1,9 @@
 # Name,    Type, SubType, Offset,    Size,      Flags
 nvs,       data, nvs,     0x9000,    0x5000,
-factory,   app,  factory, 0x10000,   0x100000,
-model,     data, 0x40,    0x110000,  0xEE0000,
+# factory 1.5MB: the WiFi+WebServer+DNSServer firmware is ~1.38MB, the original
+# 1MB partition overflowed at boot ("Image length doesn't fit in partition").
+factory,   app,  factory, 0x10000,   0x180000,
+# model 14.375MB: starts right after the enlarged factory. English model.bin is
+# 14.22MB so it still fits with ~157KB headroom; flash it to 0x190000.
+model,     data, 0x40,    0x190000,  0xE60000,
 coredump,  data, coredump,0xFF0000,  0x10000,

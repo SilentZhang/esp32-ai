@@ -17,6 +17,9 @@ firmware/model/golden.npz
 firmware/model/golden.txt
 firmware/esp32_llm/vocab.h
 
+# local WiFi credentials (copy secrets.h.example -> secrets.h in each sketch)
+firmware/**/secrets.h
+
 # raw video / recordings (demo footage — keep out of the repo)
 video/
 videos/
