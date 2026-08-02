@@ -1374,7 +1374,142 @@ def _iter_json_files(root: str) -> Iterable[str]:
             if low.endswith(".json") or low.endswith(".jsonl"):
                 yield os.path.join(dirpath, fn)
 
-def _load_one_json(path: str) -> List[str]:
+# ---- Streaming JSON parser for large files ---------------------------------
+# Files larger than this threshold are stream-parsed instead of bulk-loaded
+# with json.load().  500 MB is a safe cutoff: below this, json.load() is
+# fast and memory is manageable; above it, the 2-3x memory blowup from Python
+# object overhead starts causing MemoryError on typical 32-64 GB systems.
+_JSON_STREAM_THRESHOLD = 500 * 1024 * 1024  # 500 MB
+
+def _stream_json_array(path: str, max_chars: Optional[int] = None):
+    """Stream-parse a large JSON file, yielding text strings one at a time.
+
+    Robust to all common scraped-corpus shapes:
+      * ``[{"text": ...}, ...]``  — JSON array of small objects
+      * ``{"data": [{"text": ...}, ...]}`` — wrapper object around an array
+      * one ``{"text": ...}`` per line (file mislabeled .json)
+      * a single giant object — inner small objects are still extracted
+
+    Reads in BINARY + incremental UTF-8 decode (no re-encode to count bytes),
+    then repeatedly ``json.JSONDecoder.raw_decode()`` from each ``{`` in the
+    buffer.  raw_decode does all string/escape/brace tracking in C, so it is
+    both fast and correct (unlike a hand-rolled byte scanner).
+
+    The one subtlety: when a ``{`` starts an object far too large to be a
+    single document (a wrapper like ``{"data": [...]}``, or a giant blob), we
+    SKIP that ``{`` and look for the next one.  Inner array elements are small
+    and parse immediately, while the wrapper is never buffered in full — so
+    memory stays O(max_single_doc) regardless of file size.  Skipping is safe
+    because raw_decode only ever succeeds on a *complete, valid* JSON object;
+    a stray ``{`` inside a string value fails to parse and is skipped too.
+
+    This is the fix for the 17 GB ``aaaa.json`` hang: that file is a single
+    wrapper object, so the old code buffered the whole 17 GB trying (and
+    failing) to ``raw_decode`` the wrapper and never reached the progress
+    print.  Now the wrapper ``{`` is skipped after 16 MB and its inner
+    ``{"text": ...}`` elements are yielded normally.
+
+    If ``max_chars`` is given, stops once that many characters have been
+    yielded — so a 17 GB file does not fill RAM (the tiny 14 MB ESP32 model
+    only needs a small sample; see ``--corpus-max-mb``).
+    """
+    import codecs
+    _CHUNK = 1 << 23            # 8 MB binary read
+    # A pending object bigger than this is a wrapper/giant, not a real doc:
+    # skip its '{' and look for the next one (inner array elements are small).
+    _MAX_PENDING = 16 << 20     # 16 MB
+    decoder = json.JSONDecoder()
+    inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    file_size = os.path.getsize(path)
+    bytes_read = 0
+    docs_yielded = 0
+    yielded_chars = 0
+    t0 = time.time()
+    last_report = t0
+
+    buf = ""
+    offset = 0          # parse cursor in buf (avoids repeated slicing)
+
+    def _report(force=False):
+        nonlocal last_report
+        now = time.time()
+        if not (force or now - last_report >= 10):
+            return
+        elapsed = now - t0
+        pct = bytes_read / file_size * 100 if file_size else 0
+        speed = bytes_read / 1e6 / elapsed if elapsed > 0 else 0
+        eta_s = (file_size - bytes_read) / 1e6 / speed if speed > 0 else 0
+        cap_msg = (f", capped {yielded_chars/1e6:.0f}/{max_chars/1e6:.0f} MB"
+                   if max_chars else "")
+        print(f"  [stream] {bytes_read/1e9:.2f} / {file_size/1e9:.2f} GB "
+              f"({pct:.1f}%), {docs_yielded:,} docs{cap_msg}, "
+              f"{speed:.1f} MB/s, ETA ~{eta_s/60:.0f} min "
+              f"({elapsed/60:.1f} min elapsed)", flush=True)
+        last_report = now
+
+    with open(path, "rb") as f:
+        eof = False
+        while not eof:
+            chunk = f.read(_CHUNK)
+            if not chunk:
+                buf += inc.decode(b"", final=True)   # flush decoder tail
+                eof = True
+            else:
+                bytes_read += len(chunk)
+                buf += inc.decode(chunk)
+
+            # Parse as many complete objects as the buffer currently holds.
+            while True:
+                brace = buf.find('{', offset)
+                if brace < 0:
+                    # No object start in the remaining buffer — discard it.
+                    buf = ""
+                    offset = 0
+                    break
+                try:
+                    obj, end = decoder.raw_decode(buf, brace)
+                except (json.JSONDecodeError, ValueError):
+                    pending = len(buf) - brace
+                    if pending > _MAX_PENDING:
+                        # This '{' starts an object far too large to be one doc
+                        # (wrapper like {"data":[...]} or a giant blob).
+                        # Discard up to here and look for the next '{' — inner
+                        # array elements are small and parse normally.
+                        buf = buf[brace + 1:]
+                        offset = 0
+                        continue
+                    # Genuinely incomplete small object — keep from this '{'
+                    # and wait for more data.
+                    if brace > 0:
+                        buf = buf[brace:]
+                        offset = 0
+                    break
+                for s in _strings_from_any(obj):
+                    if not s:
+                        continue
+                    docs_yielded += 1
+                    yielded_chars += len(s)
+                    yield s
+                    if max_chars is not None and yielded_chars >= max_chars:
+                        _report(force=True)
+                        print(f"  [stream] reached {max_chars/1e6:.0f} MB char "
+                              f"cap — stopping early (file is "
+                              f"{file_size/1e9:.1f} GB; only a sample is "
+                              f"needed for the 14 MB model).", flush=True)
+                        return
+                offset = end
+
+            # Trim already-parsed prefix so buf stays bounded.
+            if offset > _CHUNK or (offset > 0 and len(buf) > _MAX_PENDING * 2):
+                buf = buf[offset:]
+                offset = 0
+
+            _report()
+
+    _report(force=True)
+
+def _load_one_json(path: str, max_chars: Optional[int] = None) -> List[str]:
     """Load one .json or .jsonl file, return a list of plain-text docs.
 
     Accepted shapes per file:
@@ -1383,12 +1518,44 @@ def _load_one_json(path: str) -> List[str]:
       - JSON object whose value is a list of {"text": ...}
     If text field isn't at top level, we also do the same _extract_strings
     recursion used for LinDaiyu (handles weird nested scraped shapes).
+
+    For files larger than _JSON_STREAM_THRESHOLD (default 500 MB), the JSON
+    array is stream-parsed via ``_stream_json_array`` (binary read + C-accelerated
+    raw_decode, robust to wrapper objects). Memory is O(max_single_doc) instead
+    of O(file_size), so multi-GB files work without MemoryError.
+
+    If ``max_chars`` is given, collection stops once that many characters have
+    been gathered — prevents OOM when a corpus dir totals tens of GB (the tiny
+    ESP32 model only needs a small sample; see ``--corpus-max-mb``).
     """
     size = os.path.getsize(path)
     if size == 0:
         return []
     out: List[str] = []
     ext = os.path.splitext(path)[1].lower()
+    # Running char total (avoids O(n) sum() per line -> O(n^2) on big jsonl).
+    total_chars = 0
+
+    def _add(strings: List[str]) -> None:
+        nonlocal total_chars
+        for s in strings:
+            if s:
+                out.append(s)
+                total_chars += len(s)
+
+    def _cap_reached() -> bool:
+        return max_chars is not None and total_chars >= max_chars
+
+    # ---- Large .json files: stream-parse to avoid MemoryError ---------------
+    # json.load(f) on a 16 GB file needs ~48-64 GB RAM (raw string + Python
+    # object overhead).  Stream-parsing keeps only one object in memory at a
+    # time, so file size is effectively unlimited.
+    if ext == ".json" and size > _JSON_STREAM_THRESHOLD:
+        for s in _stream_json_array(path, max_chars=max_chars):
+            if s:
+                out.append(s)
+        return out
+
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         if ext == ".jsonl":
             for line in f:
@@ -1399,7 +1566,9 @@ def _load_one_json(path: str) -> List[str]:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                out.extend(_strings_from_any(obj))
+                _add(_strings_from_any(obj))
+                if _cap_reached():
+                    return out
         else:
             # .json: first try parse-as-array. If JSONDecodeError, retry line
             # by line as jsonl (common scraped-data misnaming).
@@ -1416,9 +1585,11 @@ def _load_one_json(path: str) -> List[str]:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    out.extend(_strings_from_any(obj))
+                    _add(_strings_from_any(obj))
+                    if _cap_reached():
+                        return out
             else:
-                out.extend(_strings_from_any(obj))
+                _add(_strings_from_any(obj))
     return out
 
 def _strings_from_any(obj) -> List[str]:
@@ -1729,6 +1900,14 @@ def main():
     ap.add_argument("--skip-dedup", action="store_true",
                     help="Skip exact+near dedup pass (only do this if you're "
                          "SURE the local corpus has been deduped upstream).")
+    ap.add_argument("--corpus-max-mb", type=int, default=1024,
+                    help="Max MB of raw text to load from --corpus-dir (default "
+                         "1024). Once this many chars are gathered, loading "
+                         "STOPS early — a 17 GB scraped corpus would otherwise "
+                         "fill RAM, and the tiny 14 MB ESP32 model only needs a "
+                         "small sample (BPE training already subsamples to 50 MB). "
+                         "Raise to 4096+ if you have lots of RAM and want more "
+                         "dedup coverage; lower to 256-512 to speed up the run.")
     ap.add_argument("--min-doc-chars", type=int, default=40,
                     help="Drop docs shorter than this after cleaning.")
     ap.add_argument("--workers", type=int, default=None,
@@ -1857,31 +2036,57 @@ def main():
         if not os.path.isdir(root):
             raise SystemExit(f"ERROR: --corpus-dir does not exist: {root}")
         files = list(_iter_json_files(root))
-        print(f"\n[local-corpus] scanning {root} -> {len(files)} json/jsonl files")
+        # Char budget: stop loading once enough text is gathered.  Without this,
+        # a 17 GB corpus would fill RAM (the tiny 14 MB ESP32 model only needs a
+        # small sample; --bpe-train-mb already subsamples to 50 MB for BPE).
+        budget_chars = args.corpus_max_mb * 1_000_000
+        print(f"\n[local-corpus] scanning {root} -> {len(files)} json/jsonl files "
+              f"(char cap: {budget_chars/1e6:.0f} MB)")
         t0 = time.time()
         total_bytes = 0
+        loaded_chars = 0
         bad = 0
         last = time.time()
+        cap_hit = False
         for idx, fp in enumerate(files, 1):
             try:
                 sz = os.path.getsize(fp)
                 total_bytes += sz
-                got = _load_one_json(fp)
+                remaining = budget_chars - loaded_chars
+                if sz > _JSON_STREAM_THRESHOLD:
+                    print(f"  [stream] {fp} ({sz/1e9:.2f} GB) — "
+                          f"stream-parsing (cap {remaining/1e6:.0f} MB) ...",
+                          flush=True)
+                    t_stream = time.time()
+                    got = _load_one_json(fp, max_chars=remaining)
+                    print(f"  [stream] done: {len(got):,} docs "
+                          f"({time.time()-t_stream:.1f}s)", flush=True)
+                else:
+                    got = _load_one_json(fp, max_chars=remaining)
             except Exception as e:  # OSError / UnicodeError / MemoryError etc.
                 bad += 1
                 got = []
                 if bad < 20:
                     print(f"  [warn] skip {fp}: {e!r}")
             local_docs.extend(got)
+            loaded_chars += sum(len(s) for s in got)
             if idx and (idx % 250 == 0 or time.time() - last > 5):
                 print(f"  loaded {idx}/{len(files)} files, "
                       f"{total_bytes/1e9:.2f} GB scanned, "
-                      f"{len(local_docs):,} raw docs, bad_files={bad} "
-                      f"({time.time()-t0:.1f}s)")
+                      f"{len(local_docs):,} raw docs "
+                      f"({loaded_chars/1e6:.1f}/{budget_chars/1e6:.0f} MB), "
+                      f"bad_files={bad} ({time.time()-t0:.1f}s)")
                 last = time.time()
-        print(f"[local-corpus] loaded {len(local_docs):,} raw docs from "
-              f"{len(files)} files ({total_bytes/1e9:.2f} GB) in "
-              f"{time.time()-t0:.1f}s")
+            if loaded_chars >= budget_chars:
+                cap_hit = True
+                print(f"[local-corpus] char cap reached ({loaded_chars/1e6:.0f} MB) "
+                      f"after {idx}/{len(files)} files — stopping early. "
+                      f"(Raise --corpus-max-mb to load more.)")
+                break
+        print(f"[local-corpus] loaded {len(local_docs):,} raw docs "
+              f"({loaded_chars/1e6:.1f} MB) from {idx} files "
+              f"({total_bytes/1e9:.2f} GB scanned) in {time.time()-t0:.1f}s"
+              f"{' [capped]' if cap_hit else ''}")
 
         # --- Step 2c: clean every local doc BEFORE dedup ---
         print("\n[local-corpus] heavy-clean + min-char filter ...")
