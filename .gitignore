@@ -16,6 +16,22 @@ firmware/model/model.bin
 firmware/model/golden.npz
 firmware/model/golden.txt
 firmware/esp32_llm/vocab.h
+firmware/esp32_llm_zh/zh/vocab.h
+firmware/esp32_llm_zh/zh/vocab_encode.h
+
+# chinese model export artifacts
+firmware/model/zh/
+
+# chinese training artifacts
+data/zh/*.bin
+data/zh/*.txt
+data/zh/*.json
+!data/zh/prepare_zh.py
+!data/zh/_peek.py
+!data/zh/LinDaiyu.jsonl
+
+# IDE local config
+.trae/
 
 # local WiFi credentials (copy secrets.h.example -> secrets.h in each sketch)
 firmware/**/secrets.h
