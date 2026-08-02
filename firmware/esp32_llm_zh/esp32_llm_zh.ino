@@ -79,6 +79,17 @@ static const int   REP_HISTORY_SZ  = 64;
 // Upper bound on tokens we will accept for a typed prompt.
 #define PROMPT_MAX_TOKS 128
 
+// ---- PSRAM budget cap on seq_len -------------------------------------------
+// The D=512 transferred MiniMind build needs far more PSRAM than the original
+// D=128 English build.  The int8 head alone is V*D = 8192*512 = 4 MB, and the
+// KV cache is 2*L*S*D*4 = 24*S KB.  With 8 MB PSRAM minus system/WiFi overhead
+// (~1 MB), the budget for user allocations is ~7 MB.  At S=128 the KV cache
+// alone is 3 MB, pushing total past 7 MB and causing ps() to hang.  Capping S
+// to 96 keeps KV cache at 2.25 MB and total at ~6.4 MB — fits with headroom.
+// The model was trained with S=128, so positions 0..95 are within the trained
+// RoPE range; generation just uses a shorter context window.
+#define MAX_SEQ_LEN 96
+
 // Emit one token to every active output (serial always; TFT when enabled).
 static void emit(int tok) {
   if (tok >= VOCAB_N) return;
@@ -104,14 +115,20 @@ Scratch s;
 // The head is scanned in full every token and dominates runtime. We stage it as
 // int8 in PSRAM at boot (int4 nibbles unpacked ONCE), so per token there is no
 // nibble unpacking and no float conversion of weights -- just int8 x int8 ->
-// int32 dot per row. Its input dim (D=96) is a single group, so one scale per
-// row. int8-activation quality was validated on host (val perplexity delta ~0,
+// int32 dot per row. The dot is group-wise (one fp16 scale per quant group of
+// 128 cols), so any D works: D=96/128 => 1 group/row (the original English
+// build), D=512 => 4 groups/row (the transferred MiniMind zh build).
+// int8-activation quality was validated on host (val perplexity delta ~0,
 // see firmware/host_verify/ppl.c). Output rows split across both LX7 cores.
-static int8_t *head_w8 = NULL;      // [rows * cols] unpacked int8 weights (-7..7)
-static float  *head_scale8 = NULL;  // [rows] per-row dequant scale
-static int head_rows, head_cols;
+static int8_t *head_w8 = NULL;      // [rows * cols] unpacked int8 weights (-8..7)
+static float  *head_scale8 = NULL;  // [rows * n_groups] per-GROUP dequant scale
+static int head_rows, head_cols, head_ng, head_group;
 
-static int8_t head_actq[128];       // quantized activation, shared by both cores
+// Sized for D up to 1024 (was 128, which overflowed once d_model grew past 128 —
+// the transferred MiniMind build is D=512, so the head input is 512 wide). It is
+// written once by quantize_act() before the dual-core dispatch and only read
+// during the dot products, so sharing across both cores is safe.
+static int8_t head_actq[1024];
 static float  head_acts;            // its scale
 
 // int8 dot -> int32. Tight and branch-free so the S3 int SIMD / -O3 unrolls it.
@@ -122,9 +139,22 @@ static inline int32_t dot_i8(const int8_t *a, const int8_t *b, int n) {
 }
 
 static void head_rows_range(float *y, int r0, int r1) {
-  for (int r = r0; r < r1; r++)
-    y[r] = (float)dot_i8(head_actq, head_w8 + (size_t)r * head_cols, head_cols)
-           * head_scale8[r] * head_acts;
+  // Group-wise int8 dot: sum over quant groups of (int8_dot * group_scale), then
+  // scale by the activation scale. Numerically identical to matvec_q8 for the
+  // head; the only change vs the old single-group form is that cols>group (true
+  // once D=512 => n_groups=4) is handled instead of silently dropping groups 1..3.
+  for (int r = r0; r < r1; r++) {
+    const int8_t *wr = head_w8 + (size_t)r * head_cols;
+    const float *sc = head_scale8 + (size_t)r * head_ng;
+    float acc = 0.f;
+    for (int gi = 0; gi < head_ng; gi++) {
+      int begin = gi * head_group;
+      int end = begin + head_group;
+      if (end > head_cols) end = head_cols;
+      acc += (float)dot_i8(head_actq + begin, wr + begin, end - begin) * sc[gi];
+    }
+    y[r] = acc * head_acts;
+  }
 }
 
 // dual-core plumbing (worker does the first half of the rows on core 0)
@@ -161,8 +191,9 @@ static void *ps(size_t n) {
 // Unpack the (row-capped) head from int4 to int8 in PSRAM, once at boot.
 static void stage_head_int8(QT *t) {
   head_rows = t->rows; head_cols = t->cols;
+  head_group = t->group; head_ng = t->n_groups;   // n_groups = ceil(cols/group)
   head_w8 = (int8_t *)ps((size_t)head_rows * head_cols);
-  head_scale8 = (float *)ps((size_t)head_rows * sizeof(float));
+  head_scale8 = (float *)ps((size_t)head_rows * head_ng * sizeof(float));
   for (int r = 0; r < head_rows; r++) {
     const uint8_t *row = t->codes + (size_t)r * t->row_bytes;
     int8_t *dst = head_w8 + (size_t)r * head_cols;
@@ -171,10 +202,13 @@ static void stage_head_int8(QT *t) {
       int code = (j & 1) ? (byte >> 4) : (byte & 0xF);
       dst[j] = (int8_t)(code - 8);
     }
-    head_scale8[r] = half2float(t->scales[(size_t)r * t->n_groups]);  // n_groups==1
+    const uint16_t *sr = t->scales + (size_t)r * head_ng;
+    for (int gi = 0; gi < head_ng; gi++)
+      head_scale8[(size_t)r * head_ng + gi] = half2float(sr[gi]);
   }
-  Serial.printf("head staged int8: %.2f MB\n",
-                ((size_t)head_rows * head_cols + head_rows * 4) / 1e6);
+  Serial.printf("head staged int8: %.2f MB (ng=%d, group=%d)\n",
+                ((size_t)head_rows * head_cols + (size_t)head_rows * head_ng * 4) / 1e6,
+                head_ng, head_group);
 }
 
 static void blink(uint8_t g) {
@@ -448,6 +482,18 @@ void setup() {
     Serial.println("  -> flash the zh model.bin to 0x110000, or check gen_assets.py --vocab matches");
   }
 
+  // Cap seq_len to fit PSRAM budget (see MAX_SEQ_LEN comment above).  The model
+  // was trained with a longer context, but using a shorter window at inference
+  // is safe — RoPE positions 0..MAX_SEQ_LEN-1 are all within the trained range.
+  if (c->seq_len > MAX_SEQ_LEN) {
+    Serial.printf("seq_len capped: %d -> %d (PSRAM budget for D=%d)\n",
+                  c->seq_len, MAX_SEQ_LEN, c->dim);
+    c->seq_len = MAX_SEQ_LEN;
+  }
+
+  Serial.printf("PSRAM free before alloc: %u KB\n",
+                heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
+
 #if USE_DISPLAY
   display_begin();
   display_report();
@@ -458,6 +504,8 @@ void setup() {
   // (and have no decode entry), so we neither stage nor score them.
   model.tok_emb.rows = VOCAB_N;
   stage_head_int8(&model.tok_emb);  // int8-staged head; input embedding still uses mmap
+  Serial.printf("PSRAM free after head staging: %u KB\n",
+                heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
   inference_task = xTaskGetCurrentTaskHandle();
   if (xTaskCreatePinnedToCore(head_worker_main, "head", 4096, NULL, 2,
                              &head_worker, 0) != pdPASS) {
@@ -467,6 +515,8 @@ void setup() {
   model.head_matvec = head_matvec_int8;
 
   int D = c->dim, L = c->n_layers, P = c->ple_dim, F = c->ffn, V = c->vocab, S = c->seq_len;
+  Serial.printf("allocating scratch: L=%d S=%d D=%d V=%d  (KV cache = %.2f MB)\n",
+                L, S, D, V, (double)2 * L * S * D * 4 / 1e6);
   s.x = (float *)ps(D * 4);
   s.h = (float *)ps((F > D ? F : D) * 4);
   s.qkv = (float *)ps(3 * D * 4);
