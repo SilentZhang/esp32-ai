@@ -49,6 +49,68 @@ def _fmt_ints(arr, per_row=20):
     return "\n".join(lines)
 
 
+def _build_unicode_to_byte():
+    """Inverse of GPT-2's byte_to_unicode() mapping.
+
+    ByteLevel BPE maps each of the 256 raw bytes to a unique Unicode character
+    so that all bytes become printable text.  We reverse this to recover the
+    original raw bytes from a token's ByteLevel string.
+
+    This is needed because ``tok.decode([i])`` does NOT correctly round-trip
+    single-byte tokens for bytes 0x80–0xFF: those bytes aren't valid standalone
+    UTF-8, so the tokenizer's decoder replaces them with U+FFFD (�), producing
+    the wrong byte sequence (0xEF 0xBF 0xBD instead of the original byte).
+    Using ``tok.id_to_token(i)`` + this inverse mapping recovers the exact
+    original bytes for every token, including single-byte fallbacks.
+    """
+    # Replicate GPT-2 bytes_to_unicode()
+    bs = (list(range(ord("!"), ord("~") + 1)) +
+          list(range(ord("¡"), ord("¬") + 1)) +
+          list(range(ord("®"), ord("ÿ") + 1)))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+# Module-level cache (built once, reused by both en and zh paths).
+_UNICODE_TO_BYTE = None
+
+def _token_id_to_bytes(tok, tid: int) -> bytes:
+    """Recover the original raw bytes that a BPE token id represents.
+
+    Uses ``tok.id_to_token(tid)`` + the inverse ByteLevel mapping so that
+    single-byte fallback tokens for bytes 0x80-0xFF produce the correct 1-byte
+    value.  Falls back to ``tok.decode()`` only for special tokens whose
+    string form contains characters outside the ByteLevel alphabet (e.g.
+    '<|endoftext|>').
+    """
+    global _UNICODE_TO_BYTE
+    if _UNICODE_TO_BYTE is None:
+        _UNICODE_TO_BYTE = _build_unicode_to_byte()
+
+    token_str = tok.id_to_token(tid)
+    if token_str is None:
+        # Shouldn't happen for a valid vocab id, but be safe.
+        return b""
+
+    # Try the inverse ByteLevel mapping first.  If every character in the
+    # token string is in the mapping, we can recover the exact bytes.
+    try:
+        return bytes(_UNICODE_TO_BYTE[c] for c in token_str)
+    except KeyError:
+        # Special tokens (e.g. '<|endoftext|>') contain characters that ARE
+        # in the ByteLevel alphabet, so the KeyError path is rare.  But if
+        # the token string has chars outside it, fall back to UTF-8 encode.
+        # For the encoder this is fine — special tokens are never matched
+        # against user text input.
+        return token_str.encode("utf-8")
+
+
 def _parse_c_int_array(text: str, name: str):
     """Pull comma-separated integers out of `static const [TYPE] name[...] = { ... };`."""
     # TYPE can be multi-word ("unsigned char", "signed long", etc.) so match
@@ -88,6 +150,24 @@ def _build_encoder_and_write(token_bytes, V, out_enc, self_test_bytes=b"Once upo
     for c in range(256):
         groups[c].sort(key=lambda tid: len(token_bytes[tid]), reverse=True)
 
+    # ---- Byte coverage check ----------------------------------------------
+    # Every one of the 256 possible byte values MUST have at least one token
+    # (the single-byte ByteLevel fallback).  If any byte has zero tokens,
+    # encode_text() on the ESP32 will fail with "unmatched byte" when the user
+    # types any character whose UTF-8 contains that byte.
+    missing = [c for c in range(256) if not groups[c]]
+    if missing:
+        missing_hex = ", ".join(f"0x{c:02X}" for c in missing)
+        print(f"WARNING: {len(missing)} bytes have no token in the encoder:")
+        print(f"  missing: {missing_hex}")
+        print(f"  This means encode_text() will fail for any input containing")
+        print(f"  these bytes.  The likely cause is that tok.decode([i]) was")
+        print(f"  used instead of the inverse ByteLevel mapping to extract")
+        print(f"  token bytes — single-byte fallbacks for 0x80-0xFF get")
+        print(f"  corrupted to U+FFFD and end up in the wrong group.")
+    else:
+        print(f"byte coverage OK: all 256 bytes have >=1 token (bytefallback safe)")
+
     group_off = [0]
     all_ids = []
     for c in range(256):
@@ -111,7 +191,8 @@ def _build_encoder_and_write(token_bytes, V, out_enc, self_test_bytes=b"Once upo
         f.write("\n};\n")
         f.write("\n// Encode up to text_len raw UTF-8 bytes into out[] (token ids),\n")
         f.write("// returning the count. Returns -1 if a byte had no match.\n")
-        f.write("// Because BPE bytefallback covers all 256 bytes, match is guaranteed.\n")
+        f.write("// Because BPE bytefallback covers all 256 bytes, match is guaranteed\n")
+        f.write("// IF gen_assets.py used the inverse ByteLevel mapping (not tok.decode).\n")
         f.write("static int encode_text(const char *text, int text_len,\n")
         f.write("                       int *out, int out_max) {\n")
         f.write("  int n = 0, pos = 0;\n")
@@ -131,7 +212,10 @@ def _build_encoder_and_write(token_bytes, V, out_enc, self_test_bytes=b"Once upo
         f.write("      }\n")
         f.write("      if (eq) { matched = tok; break; }\n")
         f.write("    }\n")
-        f.write("    if (matched < 0) return -1;\n")
+        f.write("    if (matched < 0) {\n")
+        f.write("      Serial.printf(\"encode: unmatched byte 0x%02X at pos %d (group [%d,%d) empty)\\n\", c, pos, start, end);\n")
+        f.write("      return -1;\n")
+        f.write("    }\n")
         f.write("    out[n++] = matched;\n")
         f.write("    pos += VOCAB_OFF[matched + 1] - VOCAB_OFF[matched];\n")
         f.write("  }\n")
@@ -208,8 +292,7 @@ def main():
 
         token_bytes = []
         for i in range(V):
-            s = tok.decode([i])
-            token_bytes.append(s.encode("utf-8"))
+            token_bytes.append(_token_id_to_bytes(tok, i))
         _write_vocab_h(token_bytes, V, OUT_DEC_ZH)
 
         zh_test = PROMPT_ZH.encode("utf-8")
@@ -261,8 +344,7 @@ def main():
 
         token_bytes = []
         for i in range(V):
-            s = tok.decode([i])
-            token_bytes.append(s.encode("utf-8"))
+            token_bytes.append(_token_id_to_bytes(tok, i))
         _write_vocab_h(token_bytes, V, OUT_DEC)
 
         test = "Once upon a time there was a little"
