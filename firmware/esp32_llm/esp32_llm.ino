@@ -45,6 +45,15 @@ static void display_report() {
 static const int PROMPT_IDS[] = {433, 447, 259, 405};
 static const int N_GENERATE = 200;
 
+// ---- Sampling configuration ------------------------------------------------
+// See esp32_llm_zh.ino for full comments. Greedy decoding causes repetition
+// degeneration on small models; temperature + top-k + repetition penalty
+// fixes it. 0.0 = greedy (off), 0.8 = good default, 1.0 = raw distribution.
+static const float SAMPLING_TEMP   = 0.8f;
+static const int   SAMPLING_TOP_K  = 40;
+static const float REP_PENALTY     = 1.3f;
+static const int   REP_HISTORY_SZ  = 64;
+
 // Maximum chars typed on one line before hitting Enter. TinyStories prompts are short.
 #define LINE_BUF_CHARS 256
 // Upper bound on tokens we will accept for a typed prompt.
@@ -154,9 +163,66 @@ static void blink(uint8_t g) {
 #endif
 }
 
+// ---- Repetition penalty history (ring buffer of recent tokens) -------------
+static int rep_hist[REP_HISTORY_SZ];
+static int rep_n = 0;
+static void rep_reset() { rep_n = 0; }
+static void rep_push(int tok) {
+  if (rep_n >= REP_HISTORY_SZ) {
+    memmove(rep_hist, rep_hist + 1, (REP_HISTORY_SZ - 1) * sizeof(int));
+    rep_hist[REP_HISTORY_SZ - 1] = tok;
+  } else {
+    rep_hist[rep_n++] = tok;
+  }
+}
+
+// ---- Stochastic sampling: temperature + top-k + repetition penalty ---------
+// See esp32_llm_zh.ino for full comments.
+static int sample_token(float *logits, int vocab_n) {
+  if (SAMPLING_TEMP <= 0.0f) {
+    int best = 0; float bv = -1e30f;
+    for (int v = 0; v < vocab_n; v++)
+      if (logits[v] > bv) { bv = logits[v]; best = v; }
+    return best;
+  }
+  for (int i = 0; i < rep_n; i++) {
+    int t = rep_hist[i];
+    if (t < 0 || t >= vocab_n) continue;
+    if (logits[t] > 0.0f) logits[t] /= REP_PENALTY;
+    else                   logits[t] *= REP_PENALTY;
+  }
+  float inv_temp = 1.0f / SAMPLING_TEMP;
+  for (int v = 0; v < vocab_n; v++) logits[v] *= inv_temp;
+  int k = SAMPLING_TOP_K < vocab_n ? SAMPLING_TOP_K : vocab_n;
+  int   top_idx[SAMPLING_TOP_K];
+  float top_val[SAMPLING_TOP_K];
+  for (int i = 0; i < k; i++) { top_idx[i] = i; top_val[i] = logits[i]; }
+  int min_pos = 0;
+  for (int i = 1; i < k; i++)
+    if (top_val[i] < top_val[min_pos]) min_pos = i;
+  for (int v = k; v < vocab_n; v++) {
+    if (logits[v] > top_val[min_pos]) {
+      top_val[min_pos] = logits[v]; top_idx[min_pos] = v;
+      min_pos = 0;
+      for (int i = 1; i < k; i++)
+        if (top_val[i] < top_val[min_pos]) min_pos = i;
+    }
+  }
+  float mx = top_val[0];
+  for (int i = 1; i < k; i++)
+    if (top_val[i] > mx) mx = top_val[i];
+  float sum = 0.0f;
+  for (int i = 0; i < k; i++) { top_val[i] = expf(top_val[i] - mx); sum += top_val[i]; }
+  float r = (float)random(1000000) / 1000000.0f * sum;
+  float cum = 0.0f;
+  for (int i = 0; i < k; i++) { cum += top_val[i]; if (r <= cum) return top_idx[i]; }
+  return top_idx[k - 1];
+}
+
 // ---- One generation pass (callable any number of times) --------------------
 // prompt_ids are encoded token IDs of length n_prompt. After priming them into
-// the KV cache we greedily generate up to N_GENERATE more tokens.
+// the KV cache we generate up to N_GENERATE more tokens via top-k sampling
+// with repetition penalty (see sample_token above).
 static void run_generation(const int *prompt_ids, int n_prompt) {
   // Fresh screen for every run (no-op if display_ok == false)
 #if USE_DISPLAY
@@ -164,9 +230,10 @@ static void run_generation(const int *prompt_ids, int n_prompt) {
 #endif
 
   Serial.print("\n>>> ");
-  // Echo the prompt as readable text before generation starts, so typed prompts
-  // show up both at input-time and in the generation transcript.
   for (int i = 0; i < n_prompt; i++) emit(prompt_ids[i]);
+
+  rep_reset();
+  for (int i = 0; i < n_prompt; i++) rep_push(prompt_ids[i]);
 
   int pos = 0, tok = 0;
   for (int i = 0; i < n_prompt; i++) {  // prime with the prompt
@@ -183,11 +250,8 @@ static void run_generation(const int *prompt_ids, int n_prompt) {
   Cfg *c = &model.c;
   (void)c;
   for (int step = 0; step < N_GENERATE && pos < model.c.seq_len; step++) {
-    // greedy: argmax over the trained vocab
-    int best = 0; float bv = -1e30f;
-    for (int v = 0; v < VOCAB_N; v++)
-      if (s.logits[v] > bv) { bv = s.logits[v]; best = v; }
-    tok = best;
+    tok = sample_token(s.logits, VOCAB_N);
+    rep_push(tok);
     emit(tok);
     blink((step & 1) ? 40 : 8);
 

@@ -51,9 +51,27 @@ static void display_report() {
 //     output. Placeholder {0} below means "no demo prompt" (boot skips straight
 //     to interactive mode).
 // ---------------------------------------------------------------------------
-static const int PROMPT_IDS[] = {1561, 172, 121, 249};
+static const int PROMPT_IDS[] = {4831, 768, 362, 172, 121, 249};
 // ---------------------------------------------------------------------------
 static const int N_GENERATE = 200;
+
+// ---- Sampling configuration ------------------------------------------------
+// The original code used pure greedy decoding (argmax), which causes severe
+// repetition degeneration on small models: the model gets stuck in loops
+// like "我我我相信相信..." because argmax always picks the single highest-
+// frequency token. These three knobs add controlled randomness to break
+// out of loops while keeping output coherent:
+//
+//   SAMPLING_TEMP   0.0 = greedy (off), 0.7-0.9 = good for Chinese, 1.0 = raw
+//   SAMPLING_TOP_K  only sample from the k most likely tokens each step
+//   REP_PENALTY     1.0 = off, 1.2-1.5 = mild, >1.5 = aggressive
+//   REP_HISTORY_SZ  how many recent tokens to penalize (64 ≈ 2-3 sentences)
+//
+// If output is too random → lower TEMP. If still repetitive → raise REP_PENALTY.
+static const float SAMPLING_TEMP   = 0.8f;
+static const int   SAMPLING_TOP_K  = 40;
+static const float REP_PENALTY     = 1.3f;
+static const int   REP_HISTORY_SZ  = 64;
 
 // CJK UTF-8 is ~3 bytes/char; 512 bytes gives ~170 chars of prompt headroom
 // (the English build uses 256 which is too tight for Chinese).
@@ -165,9 +183,96 @@ static void blink(uint8_t g) {
 #endif
 }
 
+// ---- Repetition penalty history (ring buffer of recent tokens) -------------
+static int rep_hist[REP_HISTORY_SZ];
+static int rep_n = 0;
+
+static void rep_reset() { rep_n = 0; }
+
+static void rep_push(int tok) {
+  if (rep_n >= REP_HISTORY_SZ) {
+    memmove(rep_hist, rep_hist + 1, (REP_HISTORY_SZ - 1) * sizeof(int));
+    rep_hist[REP_HISTORY_SZ - 1] = tok;
+  } else {
+    rep_hist[rep_n++] = tok;
+  }
+}
+
+// ---- Stochastic sampling: temperature + top-k + repetition penalty ---------
+// Replaces the old greedy argmax.  Pure greedy on a small under-trained model
+// inevitably spirals into "我我我相信相信..." because the single highest-
+// logit token is always "我" (or whichever high-frequency token the model
+// over-fits to).  Sampling from the top-k with a repetition penalty breaks
+// the loop while staying close to the model's intended distribution.
+//
+// Modifies `logits` in-place (safe: llm_forward overwrites them next step).
+static int sample_token(float *logits, int vocab_n) {
+  // Greedy fallback when temperature is disabled.
+  if (SAMPLING_TEMP <= 0.0f) {
+    int best = 0; float bv = -1e30f;
+    for (int v = 0; v < vocab_n; v++)
+      if (logits[v] > bv) { bv = logits[v]; best = v; }
+    return best;
+  }
+
+  // 1. Repetition penalty: lower logits of recently seen tokens.
+  //    logit > 0 → divide (shrink toward 0); logit < 0 → multiply (push more
+  //    negative).  This is the standard CTRL / HF Transformers formula.
+  for (int i = 0; i < rep_n; i++) {
+    int t = rep_hist[i];
+    if (t < 0 || t >= vocab_n) continue;
+    if (logits[t] > 0.0f) logits[t] /= REP_PENALTY;
+    else                   logits[t] *= REP_PENALTY;
+  }
+
+  // 2. Temperature scaling — sharpen or flatten the distribution.
+  float inv_temp = 1.0f / SAMPLING_TEMP;
+  for (int v = 0; v < vocab_n; v++)
+    logits[v] *= inv_temp;
+
+  // 3. Find top-k candidates via linear scan with running minimum.
+  //    O(vocab_n * k) but k=40, vocab_n=8192 → ~0.5 ms on S3 @ 240 MHz.
+  int k = SAMPLING_TOP_K < vocab_n ? SAMPLING_TOP_K : vocab_n;
+  int   top_idx[SAMPLING_TOP_K];
+  float top_val[SAMPLING_TOP_K];
+  for (int i = 0; i < k; i++) { top_idx[i] = i; top_val[i] = logits[i]; }
+  int min_pos = 0;
+  for (int i = 1; i < k; i++)
+    if (top_val[i] < top_val[min_pos]) min_pos = i;
+  for (int v = k; v < vocab_n; v++) {
+    if (logits[v] > top_val[min_pos]) {
+      top_val[min_pos] = logits[v];
+      top_idx[min_pos] = v;
+      min_pos = 0;
+      for (int i = 1; i < k; i++)
+        if (top_val[i] < top_val[min_pos]) min_pos = i;
+    }
+  }
+
+  // 4. Softmax over the k candidates (numerically stable).
+  float mx = top_val[0];
+  for (int i = 1; i < k; i++)
+    if (top_val[i] > mx) mx = top_val[i];
+  float sum = 0.0f;
+  for (int i = 0; i < k; i++) {
+    top_val[i] = expf(top_val[i] - mx);
+    sum += top_val[i];
+  }
+
+  // 5. Sample from the k candidates via inverse CDF.
+  float r = (float)random(1000000) / 1000000.0f * sum;
+  float cum = 0.0f;
+  for (int i = 0; i < k; i++) {
+    cum += top_val[i];
+    if (r <= cum) return top_idx[i];
+  }
+  return top_idx[k - 1];  // fallback (float rounding)
+}
+
 // ---- One generation pass (callable any number of times) --------------------
 // prompt_ids are encoded token IDs of length n_prompt. After priming them into
-// the KV cache we greedily generate up to N_GENERATE more tokens.
+// the KV cache we generate up to N_GENERATE more tokens via top-k sampling
+// with repetition penalty (see sample_token above).
 static void run_generation(const int *prompt_ids, int n_prompt) {
   // Fresh screen for every run (no-op if display_ok == false)
 #if USE_DISPLAY
@@ -178,6 +283,11 @@ static void run_generation(const int *prompt_ids, int n_prompt) {
   // Echo the prompt as readable text before generation starts, so typed prompts
   // show up both at input-time and in the generation transcript.
   for (int i = 0; i < n_prompt; i++) emit(prompt_ids[i]);
+
+  // Seed the repetition-penalty history with the prompt tokens so the model
+  // doesn't immediately echo them back.
+  rep_reset();
+  for (int i = 0; i < n_prompt; i++) rep_push(prompt_ids[i]);
 
   int pos = 0, tok = 0;
   for (int i = 0; i < n_prompt; i++) {  // prime with the prompt
@@ -194,11 +304,10 @@ static void run_generation(const int *prompt_ids, int n_prompt) {
   Cfg *c = &model.c;
   (void)c;
   for (int step = 0; step < N_GENERATE && pos < model.c.seq_len; step++) {
-    // greedy: argmax over the trained vocab
-    int best = 0; float bv = -1e30f;
-    for (int v = 0; v < VOCAB_N; v++)
-      if (s.logits[v] > bv) { bv = s.logits[v]; best = v; }
-    tok = best;
+    // Stochastic sampling: temperature + top-k + repetition penalty.
+    // See sample_token() above for details.
+    tok = sample_token(s.logits, VOCAB_N);
+    rep_push(tok);
     emit(tok);
     blink((step & 1) ? 40 : 8);
 

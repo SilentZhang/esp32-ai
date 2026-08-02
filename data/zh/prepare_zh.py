@@ -1605,12 +1605,93 @@ def split_honglou_chapters(text: str):
 # ===========================================================================
 # 5. BPE training
 # ===========================================================================
-def train_tokenizer(text, vocab_size):
+# Memory + time budget for the BPE training subsample, in MB of CJK *characters*
+# (not UTF-8 bytes). Override via env BPE_TRAIN_MB or --bpe-train-mb.
+#
+# TWO reasons to subsample:
+#
+#  (A) MEMORY: HuggingFace tokenizers (Rust backend) does NOT stream
+#      train_from_iterator -- it collects ALL sequences into a Vec<String>,
+#      then builds per-sequence pre-token indices. For a 1.7 GB corpus that
+#      balloons to >64 GB and OOM-crashes.
+#
+#  (B) TIME: The "Compute merges" phase is O(vocab_size × N_tokens). Each of
+#      the 8192 merge iterations must re-scan the entire token stream to find
+#      the highest-frequency pair and update counts. At 200 MB → 12.4M words
+#      → ~120M byte-tokens, each merge iteration scans 120M tokens. 8192
+#      iterations × 120M = ~1 trillion operations → hours on a single core.
+#
+#      At 50 MB the token count drops 4x, so merge phase drops from ~hours
+#      to ~15-30 min. The resulting vocab is virtually identical because BPE
+#      merge priorities converge well before 50 MB of Chinese text.
+#
+# 50 MB chars → ~150 MB UTF-8 → Rust internal ~1-2 GB peak, ~15-30 min merge.
+# This is more than enough for an 8192-vocab Chinese BPE (GPT-2's 50K-vocab
+# tokenizer was trained on ~100 MB of English; Chinese is denser per char).
+_BPE_TRAIN_MB = int(os.environ.get("BPE_TRAIN_MB", "50"))
+
+# Cap any single document fed to the BPE trainer. Without this, a 500 KB
+# web-scrape blob with no punctuation becomes one giant ByteLevel "word"
+# whose per-word internal structure in Rust is O(n²) in word length.
+# 50K chars ≈ a very long novel chapter; anything beyond that is truncated
+# for training purposes only (the full doc is still encoded later in Step 7).
+_BPE_DOC_CHAR_CAP = 50_000
+
+
+def train_tokenizer(docs, vocab_size):
+    """Train a ByteLevel BPE tokenizer, with subsampling to control memory.
+
+    Args:
+        docs: list[str] -- one string per document (the full corpus).
+        vocab_size: target BPE vocab size.
+
+    If the total text exceeds _BPE_TRAIN_MB (default 200 MB of CJK chars),
+    a deterministic random subsample is taken. This does NOT affect the
+    quality of the resulting BPE vocab (merge priorities converge well
+    before 200 MB) but keeps Rust-side peak RAM under ~5 GB.
+    """
     path = os.path.join(HERE, f"bpe_zh{vocab_size}.json")
     if os.path.exists(path):
         print(f"already have {path}")
         return Tokenizer.from_file(path)
-    print(f"training BPE vocab={vocab_size} on {len(text) / 1e6:.2f}MB of Chinese text ...")
+
+    # Filter empties and cap individual doc length.
+    clean_docs = []
+    for d in docs:
+        if not d or not d.strip():
+            continue
+        if len(d) > _BPE_DOC_CHAR_CAP:
+            d = d[:_BPE_DOC_CHAR_CAP]
+        clean_docs.append(d)
+
+    total_chars = sum(len(d) for d in clean_docs)
+    total_mb = total_chars / 1e6
+    train_docs = clean_docs
+
+    if total_mb > _BPE_TRAIN_MB:
+        # Deterministic subsample: shuffle indices with fixed seed, take docs
+        # until we hit the target character budget.
+        import random
+        rng = random.Random(42)
+        indices = list(range(len(clean_docs)))
+        rng.shuffle(indices)
+        target_chars = int(_BPE_TRAIN_MB * 1e6)
+        sampled = []
+        sampled_chars = 0
+        for idx in indices:
+            d = clean_docs[idx]
+            sampled.append(d)
+            sampled_chars += len(d)
+            if sampled_chars >= target_chars:
+                break
+        train_docs = sampled
+        print(f"training BPE vocab={vocab_size} on {len(train_docs):,} docs "
+              f"({sampled_chars/1e6:.1f}MB subsampled from {total_mb:.1f}MB, "
+              f"seed=42) ...")
+    else:
+        print(f"training BPE vocab={vocab_size} on {len(train_docs):,} docs "
+              f"({total_mb:.2f}MB of Chinese text) ...")
+
     tok = Tokenizer(models.BPE(unk_token=None))
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tok.decoder = decoders.ByteLevel()
@@ -1620,7 +1701,7 @@ def train_tokenizer(text, vocab_size):
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
         show_progress=True,
     )
-    tok.train_from_iterator([text], trainer=trainer)
+    tok.train_from_iterator(train_docs, trainer=trainer)
     tok.save(path)
     return tok
 
@@ -1659,8 +1740,28 @@ def main():
                          "reduction (requires torch+cuda installed AND nvcc "
                          "compiler in CUDA Toolkit). If unavailable, falls "
                          "back to CPU workers automatically.")
+    ap.add_argument("--from-merged", action="store_true",
+                    help="Skip ALL download/clean/dedup steps and reload the "
+                         "already-written corpus_zh.txt directly. Use this to "
+                         "resume from a BPE-training crash without re-running "
+                         "the (slow) dedup pipeline. Requires corpus_zh.txt to "
+                         "already exist on disk.")
+    ap.add_argument("--bpe-train-mb", type=int, default=None,
+                    help="Max MB of CJK chars to feed the BPE trainer (default "
+                         "50). If the corpus exceeds this, a deterministic "
+                         "random subsample is taken. BPE vocab quality is "
+                         "virtually identical because merge priorities converge "
+                         "well before 50 MB. Lower this if the 'Compute merges' "
+                         "phase is too slow or you OOM; raise to 100-200 only "
+                         "if you have lots of RAM AND patience (merge phase "
+                         "scales linearly with data size).")
     args = ap.parse_args()
     VOCAB_SIZE = args.vocab
+
+    # Allow CLI override of the BPE subsample budget.
+    if args.bpe_train_mb is not None:
+        global _BPE_TRAIN_MB
+        _BPE_TRAIN_MB = args.bpe_train_mb
 
     # ---- Vocab safety (the 14 MB model.bin budget) -------------------------
     # PLE int4 export (group=128) easily balloons above 14 MB when vocab grows.
@@ -1671,6 +1772,75 @@ def main():
         print(f"WARNING: --vocab={args.vocab} is > {est_safe_vocab}. The "
               f"final model.bin export (export_zh.py) has a HARD 14 MB cap. "
               f"Train with --vocab <= 16384 and / or reduce d_model/layers.")
+
+    # ======================================================================
+    # Resume path: skip everything and reload corpus_zh.txt directly.
+    # Useful when BPE training crashed AFTER the (slow) dedup already wrote
+    # corpus_zh.txt to disk -- re-running the full pipeline would waste hours.
+    # ======================================================================
+    if args.from_merged:
+        if not os.path.exists(CORPUS_TXT):
+            raise SystemExit(
+                f"ERROR: --from-merged but {CORPUS_TXT} does not exist. "
+                f"Run the full pipeline once first to generate it.")
+        print(f"[from-merged] reloading {CORPUS_TXT} "
+              f"({os.path.getsize(CORPUS_TXT)/1e6:.2f} MB) ...")
+        t0 = time.time()
+        all_docs: List[str] = []
+        with open(CORPUS_TXT, "r", encoding="utf-8") as f:
+            # corpus_zh.txt format: doc + "\n" + EOT + "\n" per document.
+            # Split on EOT lines, strip the surrounding newlines.
+            buf: List[str] = []
+            for line in f:
+                if line.rstrip("\n") == EOT:
+                    if buf:
+                        all_docs.append("".join(buf).rstrip("\n"))
+                        buf = []
+                else:
+                    buf.append(line)
+            if buf:  # trailing doc without EOT (shouldn't happen, but be safe)
+                all_docs.append("".join(buf).rstrip("\n"))
+        total_chars = sum(len(d) for d in all_docs)
+        print(f"[from-merged] loaded {len(all_docs):,} docs, "
+              f"{total_chars/1e4:.1f}万字 ({total_chars/1e6:.2f} MB) "
+              f"in {time.time()-t0:.1f}s")
+
+        # Jump straight to Step 6 (BPE training) + Step 7 (encode).
+        tok = train_tokenizer(all_docs, VOCAB_SIZE)
+        eot_id = tok.token_to_id(EOT)
+        print(f"eot id = {eot_id}")
+
+        print("encoding ...")
+        ids = []
+        total_text_chars = 0
+        for i in range(0, len(all_docs), 5000):
+            batch = [d for d in all_docs[i: i + 5000] if d.strip()]
+            for d in batch:
+                total_text_chars += len(d) + len(EOT)
+            for enc in tok.encode_batch(batch):
+                ids.extend(enc.ids)
+                ids.append(eot_id)
+            print(f"  {min(i + 5000, len(all_docs))}/{len(all_docs)} docs, "
+                  f"{len(ids) / 1e6:.2f}M tokens", flush=True)
+
+        dtype = np.uint16 if VOCAB_SIZE <= 65536 else np.uint32
+        arr = np.array(ids, dtype=dtype)
+        assert arr.max() < VOCAB_SIZE, f"token id {arr.max()} >= vocab {VOCAB_SIZE}"
+        n_val = max(1, int(len(arr) * args.val_fraction))
+        train_path = os.path.join(HERE, f"train_zh{VOCAB_SIZE}.bin")
+        val_path = os.path.join(HERE, f"val_zh{VOCAB_SIZE}.bin")
+        arr[:-n_val].tofile(train_path)
+        arr[-n_val:].tofile(val_path)
+        print(f"\ntrain {len(arr) - n_val:,} tokens / val {n_val:,} tokens")
+        print(f"  -> {train_path}")
+        print(f"  -> {val_path}")
+        print(f"compression: {total_text_chars / len(arr):.2f} bytes/token")
+
+        test = "黛玉道："
+        enc = tok.encode(test)
+        print(f'\nprompt "{test}" -> {len(enc.ids)} ids: {enc.ids}')
+        print(f"round-trip: {tok.decode(enc.ids)!r}")
+        return 0
 
     # ---- Step 1: download --------------------------------------------------
     if not args.skip_download:
@@ -1795,16 +1965,22 @@ def main():
     print(f"wrote {CORPUS_TXT} ({os.path.getsize(CORPUS_TXT) / 1e6:.2f} MB)")
 
     # ---- Step 6: train BPE ------------------------------------------------
-    full_text = EOT.join(all_docs) + EOT
-    tok = train_tokenizer(full_text, VOCAB_SIZE)
+    # NOTE: do NOT concatenate all_docs into one giant string here -- the
+    # Rust BPE trainer would try to allocate ~16x the text size (≈27 GB for
+    # a 1.7 GB corpus) for its pre-token index and OOM-crash. Pass the list
+    # of per-doc strings so the trainer streams them one sequence at a time.
+    tok = train_tokenizer(all_docs, VOCAB_SIZE)
     eot_id = tok.token_to_id(EOT)
     print(f"eot id = {eot_id}")
 
     # ---- Step 7: encode all docs, write token bins ------------------------
     print("encoding ...")
     ids = []
+    total_text_chars = 0   # for compression stat (avoid materialising full_text)
     for i in range(0, len(all_docs), 5000):
         batch = [d for d in all_docs[i: i + 5000] if d.strip()]
+        for d in batch:
+            total_text_chars += len(d) + len(EOT)   # +EOT to match old full_text
         for enc in tok.encode_batch(batch):
             ids.extend(enc.ids)
             ids.append(eot_id)
@@ -1822,7 +1998,7 @@ def main():
     print(f"\ntrain {len(arr) - n_val:,} tokens / val {n_val:,} tokens")
     print(f"  -> {train_path}")
     print(f"  -> {val_path}")
-    print(f"compression: {len(full_text) / len(arr):.2f} bytes/token")
+    print(f"compression: {total_text_chars / len(arr):.2f} bytes/token")
 
     # ---- Quick prompt test -------------------------------------------------
     test = "黛玉道："
